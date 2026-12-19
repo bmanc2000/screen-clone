@@ -52,20 +52,57 @@ Notes:
 
 ## M1 Capture
 
-- [ ] `CaptureBackend` trait and fake backend in `sc-capture`
-- [ ] Windows backend: enumerate monitors with DPI, grab all monitors, list top-level windows with rects, app name and title
-- [ ] Cursor capture as a separate image with hotspot
-- [ ] Overlay window per monitor showing the frozen image (egui viewport, borderless, top-most)
-- [ ] Region drag with live size, handles, arrow-key nudge, Enter/Esc/Space
-- [ ] Window highlight under cursor and click-to-capture
-- [ ] Magnifier with pixel grid, coordinates and hex colour
-- [ ] Floating toolbar: Region, Window, Fullscreen, All monitors, delay, cursor, send-to
-- [ ] Copy to clipboard and save PNG to the library folder
-- [ ] Hotkeys: capture, repeat last region, active window, open library
-- [ ] Tests: fake backend selection maths, DPI scaling, region clamping; Windows smoke test
+- [x] `CaptureBackend` trait and fake backend in `sc-capture`
+- [x] Windows backend: enumerate monitors with DPI, grab all monitors, list top-level windows with rects, app name and title
+- [ ] Cursor capture as a separate image with hotspot (partial: real position, built-in arrow; see notes)
+- [x] Overlay window per monitor showing the frozen image (egui viewport, borderless, top-most)
+- [x] Region drag with live size, handles, arrow-key nudge, Enter/Esc/Space
+- [x] Window highlight under cursor and click-to-capture
+- [x] Magnifier with pixel grid, coordinates and hex colour
+- [x] Floating toolbar: Region, Window, Fullscreen, All monitors, delay, cursor, send-to (send-to deferred; see notes)
+- [x] Copy to clipboard and save PNG to the library folder
+- [x] Hotkeys: capture, repeat last region, active window, open library (library only logs until M4)
+- [x] Tests: fake backend selection maths, DPI scaling, region clamping; Windows smoke test
 - [ ] Independent code review; findings addressed
 
 Notes:
+
+- 2026-12-19: All capture maths is in physical virtual-desktop pixels (`sc_capture::PxRect`,
+  right/bottom exclusive). `MonitorMapping` converts overlay points to pixels using the overlay
+  window's real width in points, not the reported DPI, so egui zoom or a DPI mismatch cannot skew
+  the selection.
+- 2026-12-19: One overlay viewport per monitor via `ViewportBuilder::with_monitor(i)` (borderless
+  fullscreen on that monitor). This avoids a single window spanning monitors of different DPI,
+  which Windows resizes on `WM_DPICHANGED`. It relies on winit and xcap listing monitors in the
+  same `EnumDisplayMonitors` order. Overlay state is `overlay::state::OverlayState`, a plain struct
+  with 26 unit tests; the egui code in `overlay/mod.rs` only draws it and feeds input.
+- 2026-12-19: Interaction model: in Region mode a drag makes a region and a click (under 3 px of
+  movement) takes the window under the cursor; a click outside an existing selection clears it.
+  Window mode ignores drags. Space takes the monitor under the cursor; Enter or a double-click
+  inside the selection accepts; Esc or closing an overlay window cancels. "3 s delay" closes the
+  overlay, waits 3 s and freezes the screen again (so menus can be opened first).
+- 2026-12-19: Windows are listed with xcap; the EnumWindows index gives z-order (xcap's `z()`
+  re-enumerates all windows per call). Our own process's windows and minimised windows are
+  skipped. xcap logs an error for elevated windows it cannot open; the app's default log filter
+  turns xcap's own logging off (its failures still reach us as errors). Freezing one monitor plus
+  the window list took about 60 ms on the dev machine.
+- 2026-12-19: Cursor position comes from `GetCursorPos` (`windows-sys` 0.101, the only unsafe
+  block, in `sc-capture/src/windows.rs`). **Follow-up:** the cursor image is a built-in arrow
+  scaled to the monitor DPI; reading the real cursor bitmap (`GetCursorInfo`, `GetIconInfo`,
+  monochrome and colour cursors) is left for a later milestone. The cursor is composited only when
+  the toolbar's Cursor toggle is on (off by default); M3 will store it as its own object instead.
+- 2026-12-19: On accept the image is copied to the clipboard (`arboard`) and saved atomically
+  (`.png.part` then rename) as `Documents\Screen Clone\YYYY-MM-DD_HH-MM-SS.png`, with `_2`, `_3`
+  suffixes on clashes, on a worker thread. The timestamp is the moment of the freeze.
+- 2026-12-19: `screen-clone --capture` opens the overlay at start-up, for testing without the
+  global hotkey.
+- 2026-12-19: Left for later: send-to destinations in the toolbar (nothing to send to until the
+  editor and library exist); hiding the main status window before freezing (it currently appears
+  in captures if it is on screen; it becomes a tray-only app with the editor in M2); the Windows
+  smoke test `lists_and_captures_at_least_one_monitor` is `#[ignore]` because it needs an
+  interactive desktop (`cargo test -p sc-capture -- --ignored`; passes locally). The overlay was
+  started on a single-monitor machine and ran without errors, but mixed-DPI multi-monitor setups
+  and the interactive flow were not exercised by hand.
 
 ## M2 Editor core
 

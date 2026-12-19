@@ -34,8 +34,8 @@ sc-app ──┬──> sc-capture ──┐
 | `sc-render` | Rasterises a document: export, thumbnails, blur/pixelate, spotlight, magnify, effects | `tiny-skia`, `image`, `cosmic-text` |
 | `sc-format` | Reads and writes `.scln` archives; `.snagx` import (M5) | `zip`, `serde_json`, `sha2` |
 | `sc-library` | Library folder, SQLite index, watcher, search, tags, trash | `rusqlite` (bundled), `notify` |
-| `sc-capture` | `CaptureBackend` trait, Windows backend (monitors, windows, DPI, cursor), fake backend for tests | `xcap`, `windows` |
-| `sc-app` | Tray, global hotkeys, overlay, editor and library UI, settings | `eframe`/`egui`, `global-hotkey`, `tray-icon`, `arboard` |
+| `sc-capture` | `CaptureBackend` trait, Windows backend (monitors, windows, DPI, cursor), fake backend for tests | `xcap`, `windows-sys`, `image` |
+| `sc-app` | Tray, global hotkeys, overlay, editor and library UI, settings | `eframe`/`egui`, `global-hotkey`, `tray-icon`, `arboard`, `jiff` |
 
 ### Dependency rules
 
