@@ -127,6 +127,53 @@ impl ObjectKind {
     pub fn is_known_type(tag: &str) -> bool {
         Self::KNOWN_TYPES.contains(&tag)
     }
+
+    /// Applies `f` to every point that positions the object, including both corners of each
+    /// rectangle (rectangles are rebuilt from their mapped corners, so they stay normalised).
+    pub fn map_points(&mut self, mut f: impl FnMut(Point) -> Point) {
+        let mut rect = |r: &mut Rect| {
+            *r = Rect::from_points(
+                f(Point::new(r.x, r.y)),
+                f(Point::new(r.right(), r.bottom())),
+            );
+        };
+        match self {
+            ObjectKind::Arrow {
+                start,
+                end,
+                control,
+            } => {
+                *start = f(*start);
+                *end = f(*end);
+                if let Some(c) = control {
+                    *c = f(*c);
+                }
+            }
+            ObjectKind::Line { start, end } => {
+                *start = f(*start);
+                *end = f(*end);
+            }
+            ObjectKind::Shape { rect: r, .. }
+            | ObjectKind::Text { rect: r, .. }
+            | ObjectKind::Highlight { rect: r }
+            | ObjectKind::Blur { rect: r, .. }
+            | ObjectKind::Spotlight { rect: r, .. }
+            | ObjectKind::Image { rect: r, .. }
+            // A magnifier's `source` points into the base image, not at where the lens sits,
+            // so it stays put.
+            | ObjectKind::Magnify { rect: r, .. } => rect(r),
+            ObjectKind::Callout { rect: r, tail, .. } => {
+                rect(r);
+                *tail = f(*tail);
+            }
+            ObjectKind::Step { center, .. } => *center = f(*center),
+            ObjectKind::Pen { points } => {
+                for p in points {
+                    *p = f(*p);
+                }
+            }
+        }
+    }
 }
 
 /// One annotation on the canvas.
@@ -194,6 +241,45 @@ impl Object {
             && self.style.opacity.is_finite()
     }
 
+    /// A copy moved by `(dx, dy)`.
+    #[must_use]
+    pub fn translated(&self, dx: f32, dy: f32) -> Self {
+        let mut o = self.clone();
+        o.kind.map_points(|p| p.offset(dx, dy));
+        o
+    }
+
+    /// A copy whose [`bounds`](Self::bounds) are stretched onto `target`. Points keep their
+    /// relative position inside the bounds; along an axis where the bounds have no extent (a
+    /// horizontal line, say) the object is only moved. Step badges keep their size and centre on
+    /// `target`.
+    #[must_use]
+    pub fn with_bounds(&self, target: Rect) -> Self {
+        let from = self.bounds();
+        let axis = |v: f32, from0: f32, from_len: f32, to0: f32, to_len: f32| {
+            if from_len > f32::EPSILON {
+                to0 + (v - from0) * (to_len / from_len)
+            } else {
+                to0 + (v - from0)
+            }
+        };
+        let mut o = self.clone();
+        if let ObjectKind::Step { center, .. } = &mut o.kind {
+            *center = Point::new(
+                target.x + target.width / 2.0,
+                target.y + target.height / 2.0,
+            );
+            return o;
+        }
+        o.kind.map_points(|p| {
+            Point::new(
+                axis(p.x, from.x, from.width, target.x, target.width),
+                axis(p.y, from.y, from.height, target.y, target.height),
+            )
+        });
+        o
+    }
+
     /// The axis-aligned box the object occupies, ignoring stroke width and rotation.
     pub fn bounds(&self) -> Rect {
         match &self.kind {
@@ -245,6 +331,86 @@ mod tests {
         assert_eq!(v["rect"]["width"], 3.0);
         let back: Object = serde_json::from_value(v).unwrap();
         assert_eq!(back, o);
+    }
+
+    #[test]
+    fn translate_moves_every_point() {
+        let o = Object::new(ObjectKind::Arrow {
+            start: Point::new(1.0, 2.0),
+            end: Point::new(5.0, 6.0),
+            control: Some(Point::new(3.0, 0.0)),
+        });
+        let t = o.translated(10.0, -2.0);
+        assert_eq!(t.bounds(), Rect::new(11.0, -2.0, 4.0, 6.0));
+        assert_eq!(t.id, o.id);
+    }
+
+    #[test]
+    fn with_bounds_scales_points_into_the_target() {
+        let o = Object::new(ObjectKind::Line {
+            start: Point::new(0.0, 0.0),
+            end: Point::new(10.0, 20.0),
+        });
+        let r = o.with_bounds(Rect::new(100.0, 100.0, 20.0, 10.0));
+        assert_eq!(
+            r.kind,
+            ObjectKind::Line {
+                start: Point::new(100.0, 100.0),
+                end: Point::new(120.0, 110.0)
+            }
+        );
+        let s = Object::new(ObjectKind::Shape {
+            rect: Rect::new(0.0, 0.0, 4.0, 4.0),
+            shape: ShapeKind::Ellipse,
+        });
+        assert_eq!(
+            s.with_bounds(Rect::new(1.0, 2.0, 3.0, 4.0)).bounds(),
+            Rect::new(1.0, 2.0, 3.0, 4.0)
+        );
+    }
+
+    #[test]
+    fn with_bounds_moves_flat_objects_without_dividing_by_zero() {
+        let o = Object::new(ObjectKind::Line {
+            start: Point::new(0.0, 5.0),
+            end: Point::new(10.0, 5.0),
+        });
+        let r = o.with_bounds(Rect::new(0.0, 8.0, 20.0, 0.0));
+        assert!(r.is_valid());
+        assert_eq!(r.bounds(), Rect::new(0.0, 8.0, 20.0, 0.0));
+    }
+
+    #[test]
+    fn step_resize_recentres_without_scaling() {
+        let o = Object::new(ObjectKind::Step {
+            center: Point::new(10.0, 10.0),
+            value: 1,
+            sequence: StepSequence::Numbers,
+        });
+        let r = o.with_bounds(Rect::new(100.0, 100.0, 50.0, 50.0));
+        assert_eq!(
+            r.kind,
+            ObjectKind::Step {
+                center: Point::new(125.0, 125.0),
+                value: 1,
+                sequence: StepSequence::Numbers
+            }
+        );
+    }
+
+    #[test]
+    fn magnify_source_stays_put_when_the_lens_moves() {
+        let src = Rect::new(0.0, 0.0, 5.0, 5.0);
+        let o = Object::new(ObjectKind::Magnify {
+            source: src,
+            rect: Rect::new(10.0, 10.0, 20.0, 20.0),
+            circle: true,
+        });
+        let ObjectKind::Magnify { source, rect, .. } = o.translated(5.0, 5.0).kind else {
+            unreachable!()
+        };
+        assert_eq!(source, src);
+        assert_eq!(rect, Rect::new(15.0, 15.0, 20.0, 20.0));
     }
 
     #[test]

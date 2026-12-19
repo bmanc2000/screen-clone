@@ -30,12 +30,12 @@ sc-app ──┬──> sc-capture ──┐
 
 | Crate | Responsibility | Key dependencies |
 | --- | --- | --- |
-| `sc-core` | Document model: canvas, crop, annotation objects, styles, metadata; commands with undo/redo | `serde`, `uuid`, `thiserror` |
-| `sc-render` | Rasterises a document: export, thumbnails, blur/pixelate, spotlight, magnify, effects | `tiny-skia`, `image`, `cosmic-text` |
+| `sc-core` | Document model: canvas, crop, annotation objects, styles, metadata; commands with undo/redo | `serde`, `serde_json`, `uuid`, `thiserror` |
+| `sc-render` | Rasterises a document: export, thumbnails, blur/pixelate, spotlight, magnify, effects | `tiny-skia`, `image` (PNG/JPEG/WebP/BMP), `ab_glyph`, `epaint_default_fonts` (bundled fallback font) |
 | `sc-format` | Reads and writes `.scln` archives; `.snagx` import (M5) | `zip`, `serde_json`, `sha2` |
 | `sc-library` | Library folder, SQLite index, watcher, search, tags, trash | `rusqlite` (bundled), `notify` |
 | `sc-capture` | `CaptureBackend` trait, Windows backend (monitors, windows, DPI, cursor), fake backend for tests | `xcap`, `windows-sys`, `image` |
-| `sc-app` | Tray, global hotkeys, overlay, editor and library UI, settings | `eframe`/`egui`, `global-hotkey`, `tray-icon`, `arboard`, `jiff` |
+| `sc-app` | Tray, global hotkeys, overlay, editor and library UI, settings | `eframe`/`egui`, `global-hotkey`, `tray-icon`, `arboard`, `jiff`, `rfd`; `egui_kittest` for tests |
 
 ### Dependency rules
 
@@ -117,7 +117,7 @@ assets/<sha256>.png   cursor and any other bitmap object
 | Crate | Tests |
 | --- | --- |
 | `sc-core` | Unit tests per command and its undo; `proptest` that edit-then-undo restores the document |
-| `sc-render` | Golden-image tests against checked-in PNGs with a small tolerance |
+| `sc-render` | Golden-image tests against checked-in PNGs with a small tolerance (`task golden:update` re-records) |
 | `sc-format` | Round-trip, version, corrupt-file, and "no bitmaps in JSON" tests |
 | `sc-library` | Integration tests on temp folders: index, watcher, search, trash |
 | `sc-capture` | Fake backend everywhere; Windows-only tests behind `#[cfg(windows)]` |
@@ -135,3 +135,7 @@ assets/<sha256>.png   cursor and any other bitmap object
 | 2026-12-19 | `unsafe_code = "deny"` workspace-wide; only `sc-capture` opts in | Win32 capture needs FFI; everything else stays safe |
 | 2026-12-19 | Unknown object types are preserved, not rejected | Older builds can open files from newer builds of the same major version |
 | 2026-12-19 | Hotkey and tray events wake egui via handlers | Zero idle CPU; works while the window is hidden to the tray |
+| 2026-12-19 | Commands return their exact inverse; undo restores whole objects | Exact undo with float geometry; drags and slider moves merge into one step |
+| 2026-12-19 | Editor canvas draws annotations with `sc-render` into a texture | The canvas matches the export pixel for pixel; one renderer to test |
+| 2026-12-19 | `ab_glyph` + glyph outlines filled by tiny-skia for text, not `cosmic-text` | Small and pure Rust, no new duplicate crates; no complex shaping needed yet |
+| 2026-12-19 | Closing the editor hides it to the tray; Quit is in the tray menu | The app must stay alive for the capture hotkey |

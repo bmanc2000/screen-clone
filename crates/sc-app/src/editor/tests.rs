@@ -1,0 +1,199 @@
+//! UI tests driving the real editor through `egui_kittest`: keys, pointer drags and buttons.
+
+use eframe::egui::{self, Key, Modifiers, Pos2, Theme, ThemePreference, pos2};
+use egui_kittest::Harness;
+use egui_kittest::kittest::Queryable as _;
+use sc_core::ObjectKind;
+use sc_render::FontBook;
+
+use super::state::Tool;
+use super::{Action, Editor};
+use crate::theme;
+
+struct TestApp {
+    editor: Editor,
+    actions: Vec<Action>,
+}
+
+fn harness() -> Harness<'static, TestApp> {
+    let mut opened = false;
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(1280.0, 800.0))
+        .build_ui_state(
+            move |ui, app: &mut TestApp| {
+                if !opened {
+                    theme::install(ui.ctx());
+                    let img =
+                        image::RgbaImage::from_pixel(400, 300, image::Rgba([200, 210, 220, 255]));
+                    app.editor.open(ui.ctx(), img, "test".into());
+                    opened = true;
+                }
+                let actions = app.editor.show(ui, |_| {});
+                app.actions.extend(actions);
+            },
+            TestApp {
+                editor: Editor::new(FontBook::bundled()),
+                actions: Vec::new(),
+            },
+        );
+    h.run();
+    h
+}
+
+fn tool(h: &Harness<'_, TestApp>) -> Tool {
+    h.state().editor.state().unwrap().tool()
+}
+
+fn objects(h: &Harness<'_, TestApp>) -> usize {
+    h.state().editor.state().unwrap().doc().objects.len()
+}
+
+fn screen(h: &Harness<'_, TestApp>, x: f32, y: f32) -> Pos2 {
+    h.state().editor.mapping().unwrap().to_screen(pos2(x, y))
+}
+
+fn drag(h: &mut Harness<'_, TestApp>, from: Pos2, to: Pos2) {
+    h.hover_at(from);
+    h.run();
+    h.drag_at(from);
+    h.run();
+    let mid = from + (to - from) / 2.0;
+    h.hover_at(mid);
+    h.run();
+    h.hover_at(to);
+    h.run();
+    h.drop_at(to);
+    h.run();
+}
+
+#[test]
+fn tool_shortcuts_switch_tools() {
+    let mut h = harness();
+    assert_eq!(tool(&h), Tool::Select);
+    for (key, want) in [
+        (Key::A, Tool::Arrow),
+        (Key::R, Tool::Shape),
+        (Key::T, Tool::Text),
+        (Key::X, Tool::Crop),
+        (Key::V, Tool::Select),
+    ] {
+        h.key_press(key);
+        h.run();
+        assert_eq!(tool(&h), want, "{key:?}");
+    }
+}
+
+#[test]
+fn tool_rail_buttons_switch_tools() {
+    let mut h = harness();
+    h.get_by_label("Shape (R)").click();
+    h.run();
+    assert_eq!(tool(&h), Tool::Shape);
+}
+
+#[test]
+fn dragging_with_the_arrow_tool_draws_an_arrow_then_undo_redo() {
+    let mut h = harness();
+    h.key_press(Key::A);
+    h.run();
+    let (a, b) = (screen(&h, 50.0, 60.0), screen(&h, 250.0, 160.0));
+    drag(&mut h, a, b);
+    assert_eq!(objects(&h), 1);
+    let doc = h.state().editor.state().unwrap().doc().clone();
+    let ObjectKind::Arrow { start, end, .. } = doc.objects[0].kind else {
+        panic!("expected an arrow, got {:?}", doc.objects[0].kind);
+    };
+    assert!(
+        (start.x - 50.0).abs() < 1.5 && (start.y - 60.0).abs() < 1.5,
+        "{start:?}"
+    );
+    assert!(
+        (end.x - 250.0).abs() < 1.5 && (end.y - 160.0).abs() < 1.5,
+        "{end:?}"
+    );
+
+    h.key_press_modifiers(Modifiers::COMMAND, Key::Z);
+    h.run();
+    assert_eq!(objects(&h), 0, "Ctrl+Z undoes the whole drag");
+    h.key_press_modifiers(Modifiers::COMMAND, Key::Y);
+    h.run();
+    assert_eq!(objects(&h), 1, "Ctrl+Y redoes it");
+    h.get_by_label("Undo (Ctrl+Z)").click();
+    h.run();
+    assert_eq!(objects(&h), 0, "the Undo button works too");
+}
+
+#[test]
+fn delete_removes_the_selection() {
+    let mut h = harness();
+    h.key_press(Key::R);
+    h.run();
+    let (a, b) = (screen(&h, 100.0, 100.0), screen(&h, 200.0, 180.0));
+    drag(&mut h, a, b);
+    assert_eq!(objects(&h), 1);
+    h.key_press(Key::Delete);
+    h.run();
+    assert_eq!(objects(&h), 0);
+}
+
+#[test]
+fn theme_button_cycles_preferences() {
+    let mut h = harness();
+    assert_eq!(
+        h.ctx.options(|o| o.theme_preference),
+        ThemePreference::System
+    );
+    h.get_by_label("Theme").click();
+    h.run();
+    assert_eq!(h.ctx.theme(), Theme::Dark);
+    h.get_by_label("Theme").click();
+    h.run();
+    assert_eq!(h.ctx.theme(), Theme::Light);
+    assert_eq!(
+        h.ctx.global_style().visuals.panel_fill,
+        theme::LIGHT.surface
+    );
+}
+
+#[test]
+fn export_buttons_and_shortcuts_raise_actions() {
+    let mut h = harness();
+    h.get_by_label("Copy").click();
+    h.run();
+    h.key_press_modifiers(Modifiers::COMMAND | Modifiers::SHIFT, Key::S);
+    h.run();
+    h.key_press_modifiers(Modifiers::COMMAND, Key::E);
+    h.run();
+    let a = &h.state().actions;
+    assert!(
+        a.contains(&Action::Copy)
+            && a.contains(&Action::SaveAs)
+            && a.contains(&Action::QuickExport),
+        "{a:?}"
+    );
+}
+
+#[test]
+#[ignore = "manual: writes editor screenshots to SC_SHOT_DIR (default: the temp folder)"]
+fn screenshot() {
+    let dir =
+        std::env::var_os("SC_SHOT_DIR").map_or_else(std::env::temp_dir, std::path::PathBuf::from);
+    for (name, pref) in [
+        ("dark", ThemePreference::Dark),
+        ("light", ThemePreference::Light),
+    ] {
+        let mut h = harness();
+        h.ctx.set_theme(pref);
+        h.key_press(Key::A);
+        h.run();
+        let (a, b) = (screen(&h, 40.0, 40.0), screen(&h, 300.0, 200.0));
+        drag(&mut h, a, b);
+        h.key_press(Key::R);
+        h.run();
+        let (a, b) = (screen(&h, 60.0, 180.0), screen(&h, 200.0, 260.0));
+        drag(&mut h, a, b);
+        h.run();
+        let img = h.render().unwrap();
+        img.save(dir.join(format!("editor-{name}.png"))).unwrap();
+    }
+}

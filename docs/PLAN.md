@@ -149,19 +149,83 @@ Manual test checklist (run before closing M1; none of these can run in CI):
 
 ## M2 Editor core
 
-- [ ] `Command` trait, undo/redo stack, property test for edit-then-undo
-- [ ] `sc-render`: draw base image, crop, arrow, shape, text; export PNG/JPEG/WebP/BMP
-- [ ] Golden-image test harness (`task golden:update`)
-- [ ] Editor window layout: tool rail, canvas, properties panel, filmstrip placeholder
-- [ ] Canvas: zoom, pan, fit; hit-testing, selection, move, resize handles
-- [ ] Tools: select, arrow, shape, text, crop
-- [ ] Properties panel bound to the selection's style
-- [ ] Theme: dark and light from the design tokens, follow Windows
-- [ ] Copy, Save as, Quick export
-- [ ] `egui_kittest` tests for tool switching and undo
+- [x] `Command` trait, undo/redo stack, property test for edit-then-undo
+- [x] `sc-render`: draw base image, crop, arrow, shape, text; export PNG/JPEG/WebP/BMP
+- [x] Golden-image test harness (`task golden:update`)
+- [x] Editor window layout: tool rail, canvas, properties panel, filmstrip placeholder
+- [x] Canvas: zoom, pan, fit; hit-testing, selection, move, resize handles
+- [x] Tools: select, arrow, shape, text, crop
+- [x] Properties panel bound to the selection's style
+- [x] Theme: dark and light from the design tokens, follow Windows
+- [x] Copy, Save as, Quick export
+- [x] `egui_kittest` tests for tool switching and undo
 - [ ] Independent code review; findings addressed
 
 Notes:
+
+- 2026-12-19 (branch `m2-editor`): editor core built.
+  - `sc-core::command`: `Command` is an enum (insert, remove, move, resize, restyle, replace,
+    reorder, crop, batch). `apply` returns the exact inverse; inverses restore whole objects,
+    so undo is exact with float geometry. `History` caps undo at 500 steps;
+    `apply_merging` folds a drag or slider gesture (and a just-drawn object's insert) into one
+    step until `seal()`. Proptest: random command sequences, with and without merging, undo
+    back to the original and redo forward to the edited document; failed commands change
+    nothing.
+  - `sc-render`: tiny-skia renderer for arrows (straight and quadratic, heads at either end,
+    dot caps, white outline under the stroke), lines, rectangles, rounded rectangles, ellipses
+    (stroke, fill, opacity via an offscreen layer, simple offset shadow), text, highlight
+    (multiply), pen strokes and crop. Callout, step, blur, spotlight, magnify and image draw a
+    dashed placeholder box until M4. Text uses `ab_glyph` outlines filled by tiny-skia, greedy
+    word wrap and kerning (no complex shaping, no font fallback chain beyond one bundled font):
+    common Windows families (Segoe UI, Arial, Calibri, Consolas…) load from `%WINDIR%\Fonts`,
+    anything else falls back to the bundled Ubuntu Light; bold without a bold file is faked with
+    a thin stroke. Export: PNG, JPEG (q90, over white), lossless WebP, BMP (over white).
+  - Golden images in `crates/sc-render/tests/golden/` (arrows, shapes, text, crop/highlight/
+    placeholders) use only the bundled font; tolerance is 3 per channel on up to 0.1 % of
+    pixels; a failing test writes the actual image to the cargo target tmp dir.
+    `task golden:update` re-records them.
+  - Editor (`sc-app/src/editor`): the main window is now the editor (top bar, 56 px tool rail,
+    canvas, 280 px properties panel, 96 px filmstrip placeholder), with an empty state listing
+    the hotkeys. Captures still save a PNG to the library and copy to the clipboard (M1
+    behaviour), then open in the editor. Closing the window hides it; the tray has "Show
+    editor" and Quit. "New capture" hides the editor for 250 ms before freezing the screen so it
+    is not in the capture, and shows it again if the capture is cancelled.
+    `screen-clone --open <image>` opens a file directly (for manual testing).
+  - Canvas: fit (default, never above 100 %), Ctrl+wheel zoom around the pointer, Ctrl+0 fit,
+    Ctrl+1 100 %, zoom menu; pan with the wheel, Space+drag or middle-drag. Annotations are
+    rendered by `sc-render` into a texture covering only their bounds, re-rendered when the
+    document revision changes, so the canvas matches the export. Hit-testing follows the stroke
+    for arrows and lines and the bounds for everything else; eight box handles, or start/end/
+    bend handles for arrows (dragging the bend handle curves the arrow through the pointer).
+    Tools: select (V), arrow (A), shape (R), text (T, inline edit; double-click text to edit),
+    crop (X; drag, Enter applies, Esc resets the draft). Delete, arrow-key nudge (Shift ×10),
+    Ctrl+Z, Ctrl+Y / Ctrl+Shift+Z.
+  - Properties panel: presets, colour swatches, fill (shapes, text), width/size and opacity
+    sliders, line straight/curved and heads (arrows), shape kind, outline and shadow toggles,
+    and a layers list with visibility toggles. Edits restyle the selection and become the
+    tool's default; with nothing selected they set the tool's default.
+  - Theme: dark and light `egui::Visuals` from the design tokens (`sc-app/src/theme.rs`);
+    follows Windows by default; the top-bar button cycles follow-Windows → dark → light.
+  - Output: Copy (Ctrl+C), Save as (Ctrl+Shift+S; native `rfd` dialog on its own thread; PNG,
+    JPEG, WebP, BMP by extension, written to a temp file then renamed over the target) and
+    Export (Ctrl+E; `<capture>_edited.png` in the library folder). Rendering, encoding and disk
+    writes all run on the existing output worker thread.
+  - Tests: 10 command/history tests + a proptest; 12 renderer unit tests and 4 golden tests;
+    editor state, view and theme unit tests; 6 `egui_kittest` UI tests (tool keys, tool rail
+    button, drawing an arrow by dragging then Ctrl+Z / Ctrl+Y / Undo button, Delete, theme
+    button, export shortcuts). An `#[ignore]`d kittest renders dark and light screenshots with
+    wgpu (`cargo test -p sc-app screenshot -- --ignored`, output in `SC_SHOT_DIR`).
+  - Follow-ups: multi-select and marquee selection; rotation handles; title bar is the native
+    one rather than the mock's custom bar; "Save preset" is not built (presets are fixed);
+    the annotation layer is skipped (with a warning) if it exceeds the GPU texture limit, and
+    very large images are shown downscaled; the font list is a fixed table rather than a
+    system font enumeration; the inline text editor uses egui's font, so line breaks while
+    typing can differ slightly from the rendered result; text boxes are resized with the box
+    handles only (no auto-width).
+  - Not verified by hand: the interactive editor with a real capture (mouse drawing, inline
+    text, Save as dialog, clipboard paste into another app) and the hide-on-close / tray
+    "Show editor" flow; the app was started with `--open` and `--capture` and ran without
+    errors until stopped.
 
 ## M3 `.scln` and library
 

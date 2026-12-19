@@ -1,22 +1,29 @@
-//! Screen Clone desktop app: tray icon, global hotkeys and the capture overlay (M1).
+//! Screen Clone desktop app: tray icon, global hotkeys, the capture overlay and the editor.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod capture;
+mod editor;
 mod hotkeys;
 mod output;
 mod overlay;
+mod theme;
 
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result};
 use eframe::egui;
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
-use sc_capture::{CaptureBackend, PxRect, Snapshot};
+use sc_capture::{CaptureBackend, PxRect, RgbaImage, Snapshot};
+use sc_render::FontBook;
 use tray_icon::menu::{Menu, MenuEvent, MenuItem};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
 
+use editor::Editor;
 use hotkeys::Action;
 use overlay::state::Tool;
 use overlay::{Outcome, Overlay};
@@ -33,25 +40,69 @@ fn main() -> Result<()> {
         )
         .init();
 
+    let args = Args::parse(std::env::args().skip(1))?;
+    // `--open` is read before the window exists, so the editor starts with it.
+    let open = match &args.open {
+        Some(path) => Some((
+            image::open(path)
+                .with_context(|| format!("opening {}", path.display()))?
+                .to_rgba8(),
+            path.file_stem()
+                .map_or_else(|| "image".to_owned(), |s| s.to_string_lossy().into_owned()),
+        )),
+        None => None,
+    };
+
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Screen Clone")
-            .with_inner_size([460.0, 300.0]),
+            .with_inner_size([1280.0, 800.0])
+            .with_min_inner_size([900.0, 600.0]),
         ..Default::default()
     };
     eframe::run_native(
         "Screen Clone",
         options,
-        Box::new(|cc| {
+        Box::new(move |cc| {
             let mut app = App::new(&cc.egui_ctx)?;
+            if let Some((image, name)) = open {
+                app.editor.open(&cc.egui_ctx, image, name);
+            }
             // `screen-clone --capture` opens the overlay straight away, like pressing the hotkey.
-            if std::env::args().skip(1).any(|a| a == "--capture") {
+            if args.capture {
                 app.open_overlay();
             }
             Ok(Box::new(app))
         }),
     )
     .map_err(|e| anyhow::anyhow!("{e}"))
+}
+
+/// Command-line options.
+#[derive(Debug, Default, PartialEq)]
+struct Args {
+    /// `--capture`: start a capture straight away.
+    capture: bool,
+    /// `--open <image>`: open an image in the editor.
+    open: Option<PathBuf>,
+}
+
+impl Args {
+    fn parse(mut args: impl Iterator<Item = String>) -> Result<Self> {
+        let mut out = Self::default();
+        while let Some(a) = args.next() {
+            match a.as_str() {
+                "--capture" => out.capture = true,
+                "--open" => {
+                    out.open = Some(args.next().context("--open needs an image path")?.into());
+                }
+                other => anyhow::bail!(
+                    "unknown argument {other:?}; usage: screen-clone [--capture] [--open <image>]"
+                ),
+            }
+        }
+        Ok(out)
+    }
 }
 
 #[cfg(windows)]
@@ -76,6 +127,8 @@ struct App {
     quit_id: tray_icon::menu::MenuId,
     /// Tray item that cancels a pending delayed capture; enabled only while one is pending.
     cancel_delay_item: MenuItem,
+    /// Tray item that brings the editor window back.
+    show_editor_item: MenuItem,
     hotkey_events: Receiver<GlobalHotKeyEvent>,
     menu_events: Receiver<MenuEvent>,
     registered: Vec<(Action, Result<(), String>)>,
@@ -89,10 +142,17 @@ struct App {
     tool: Tool,
     include_cursor: bool,
     last_region: Option<PxRect>,
-    /// The single worker that copies and saves captures, and its one-line results.
-    saver: Sender<output::SaveJob>,
+    /// The single worker that copies and saves images, and its one-line results.
+    saver: Sender<output::Job>,
     saved_rx: Receiver<String>,
     status: Option<String>,
+    editor: Editor,
+    /// Set by Quit in the tray; until then closing the window only hides it.
+    quitting: bool,
+    /// The editor was hidden for a capture started from it; show it again if that is cancelled.
+    restore_editor: bool,
+    /// A Save as dialog is open (on its own thread).
+    dialog_open: Arc<AtomicBool>,
 }
 
 impl std::fmt::Debug for App {
@@ -134,10 +194,12 @@ impl App {
             })
             .collect();
 
+        let show_editor_item = MenuItem::new("Show editor", true, None);
         let cancel_delay_item = MenuItem::new("Cancel delayed capture", false, None);
         let quit = MenuItem::new("Quit Screen Clone", true, None);
         let menu = Menu::new();
-        menu.append(&cancel_delay_item)
+        menu.append(&show_editor_item)
+            .and_then(|()| menu.append(&cancel_delay_item))
             .and_then(|()| menu.append(&quit))
             .context("building the tray menu")?;
         let tray = TrayIconBuilder::new()
@@ -147,9 +209,18 @@ impl App {
             .build()
             .context("creating the tray icon")?;
 
+        theme::install(ctx);
+        let fonts = FontBook::system();
+        {
+            // Read the default annotation font now, off the UI thread.
+            let fonts = fonts.clone();
+            let _ = std::thread::Builder::new()
+                .name("font-preload".into())
+                .spawn(move || fonts.preload(&sc_core::Style::default().font_family));
+        }
         let (saved_tx, saved_rx) = channel();
         let wake = ctx.clone();
-        let saver = output::spawn_saver(move |msg| {
+        let saver = output::spawn_saver(fonts.clone(), move |msg| {
             let _ = saved_tx.send(msg);
             wake.request_repaint();
         });
@@ -158,6 +229,7 @@ impl App {
             _tray: tray,
             quit_id: quit.id().clone(),
             cancel_delay_item,
+            show_editor_item,
             hotkey_events,
             menu_events,
             registered,
@@ -171,6 +243,10 @@ impl App {
             saver,
             saved_rx,
             status: None,
+            editor: Editor::new(fonts),
+            quitting: false,
+            restore_editor: false,
+            dialog_open: Arc::default(),
         })
     }
 
@@ -193,7 +269,7 @@ impl App {
         }
     }
 
-    fn on_action(&mut self, action: Action) {
+    fn on_action(&mut self, ctx: &egui::Context, action: Action) {
         tracing::info!(action = action.label(), "hotkey pressed");
         if self.overlay.is_some() {
             tracing::debug!("overlay already open; ignoring hotkey");
@@ -204,22 +280,22 @@ impl App {
             Action::RepeatLastRegion => match self.last_region {
                 Some(r) => {
                     if let Some(s) = self.snapshot() {
-                        self.finish(&s, r, self.include_cursor);
+                        self.finish(ctx, &s, r, self.include_cursor);
                     }
                 }
-                None => self.status = Some("No region captured yet".into()),
+                None => self.set_status("No region captured yet"),
             },
             Action::CaptureActiveWindow => {
                 if let Some(s) = self.snapshot() {
                     match s.focused_window().map(|w| w.rect) {
-                        Some(r) => self.finish(&s, r, self.include_cursor),
-                        None => self.status = Some("No active window to capture".into()),
+                        Some(r) => self.finish(ctx, &s, r, self.include_cursor),
+                        None => self.set_status("No active window to capture"),
                     }
                 }
             }
             Action::OpenLibrary => {
-                tracing::info!("the library arrives in milestone M4");
-                self.status = Some("The library arrives in milestone M4".into());
+                tracing::info!("the library arrives in milestone M3");
+                self.set_status("The library arrives in milestone M3");
             }
         }
     }
@@ -238,28 +314,121 @@ impl App {
         }
     }
 
-    /// Renders the region, then saves and copies it on a worker thread.
-    fn finish(&mut self, snapshot: &Snapshot, rect: PxRect, include_cursor: bool) {
+    /// Renders the region, saves and copies it on the worker thread, and opens it in the editor.
+    fn finish(
+        &mut self,
+        ctx: &egui::Context,
+        snapshot: &Snapshot,
+        rect: PxRect,
+        include_cursor: bool,
+    ) {
+        self.restore_editor = false;
         let Some(img) = capture::render(snapshot, &rect, include_cursor) else {
-            self.status = Some("That region is off screen".into());
+            self.set_status("That region is off screen");
             return;
         };
         self.last_region = Some(rect);
         let taken = output::local_time(snapshot.taken_at());
-        if self
-            .saver
-            .send(output::SaveJob { image: img, taken })
-            .is_err()
-        {
-            tracing::error!("the capture saver thread has stopped");
-            self.status = Some("Saving is unavailable; see the log".into());
+        let name = output::file_stem(&taken);
+        self.send(output::Job::Capture(output::SaveJob {
+            image: img.clone(),
+            taken,
+        }));
+        self.open_in_editor(ctx, img, name);
+    }
+
+    fn open_in_editor(&mut self, ctx: &egui::Context, img: RgbaImage, name: String) {
+        self.editor.open(ctx, img, name);
+        show_window(ctx);
+    }
+
+    fn send(&mut self, job: output::Job) {
+        if self.saver.send(job).is_err() {
+            tracing::error!("the output thread has stopped");
+            self.set_status("Saving is unavailable; see the log");
+        }
+    }
+
+    fn set_status(&mut self, msg: &str) {
+        self.status = Some(msg.to_owned());
+        self.editor.set_status(msg);
+    }
+
+    fn on_editor_action(&mut self, ctx: &egui::Context, action: editor::Action) {
+        match action {
+            editor::Action::NewCapture => {
+                if self.overlay.is_some() || self.delayed_capture.is_some() {
+                    return;
+                }
+                // Hide the editor first so it is not in the capture; the freeze happens once the
+                // window is gone.
+                self.restore_editor = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                let at = Instant::now() + HIDE_BEFORE_CAPTURE;
+                self.delayed_capture = Some(at);
+                ctx.request_repaint_after(HIDE_BEFORE_CAPTURE);
+            }
+            editor::Action::OpenLibrary => self.set_status("The library arrives in milestone M3"),
+            editor::Action::Copy => {
+                if let Some(e) = self.editor.export() {
+                    self.send(output::Job::Copy(e));
+                }
+            }
+            editor::Action::QuickExport => {
+                if let Some(e) = self.editor.export() {
+                    self.send(output::Job::QuickExport(e));
+                }
+            }
+            editor::Action::SaveAs => {
+                if let Some(e) = self.editor.export() {
+                    self.save_as_dialog(e);
+                }
+            }
+        }
+    }
+
+    /// Asks for a file name on a separate thread (the dialog blocks), then queues the save.
+    fn save_as_dialog(&mut self, export: editor::Export) {
+        if self.dialog_open.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let saver = self.saver.clone();
+        let open = Arc::clone(&self.dialog_open);
+        let spawned = std::thread::Builder::new()
+            .name("save-as-dialog".into())
+            .spawn(move || {
+                let mut dialog = rfd::FileDialog::new()
+                    .set_title("Save image as")
+                    .set_file_name(format!("{}.png", export.name));
+                if let Ok(dir) = output::library_dir() {
+                    dialog = dialog.set_directory(dir);
+                }
+                for f in sc_render::ExportFormat::ALL {
+                    let exts: &[&str] = match f {
+                        sc_render::ExportFormat::Jpeg(_) => &["jpg", "jpeg"],
+                        _ => &[f.extension()],
+                    };
+                    dialog = dialog.add_filter(f.label(), exts);
+                }
+                let picked = dialog.save_file();
+                open.store(false, Ordering::SeqCst);
+                if let Some(mut path) = picked {
+                    if path.extension().is_none() {
+                        path.set_extension("png");
+                    }
+                    let _ = saver.send(output::Job::SaveAs { export, path });
+                }
+            });
+        if let Err(e) = spawned {
+            self.dialog_open.store(false, Ordering::SeqCst);
+            tracing::error!(error = %e, "could not open the Save as dialog");
         }
     }
 
     fn cancel_delayed_capture(&mut self) {
         if self.delayed_capture.take().is_some() {
             tracing::info!("delayed capture cancelled");
-            self.status = Some("Delayed capture cancelled".into());
+            self.set_status("Delayed capture cancelled");
         }
         self.cancel_delay_item.set_enabled(false);
     }
@@ -272,8 +441,15 @@ impl App {
         self.tool = overlay.tool();
         self.include_cursor = overlay.include_cursor();
         match outcome {
-            Outcome::Accept(rect) => self.finish(overlay.snapshot(), rect, self.include_cursor),
-            Outcome::Cancel => tracing::info!("capture cancelled"),
+            Outcome::Accept(rect) => {
+                self.finish(ctx, overlay.snapshot(), rect, self.include_cursor);
+            }
+            Outcome::Cancel => {
+                tracing::info!("capture cancelled");
+                if std::mem::take(&mut self.restore_editor) {
+                    show_window(ctx);
+                }
+            }
             Outcome::Retake { delay } => {
                 tracing::info!(secs = delay.as_secs(), "delayed capture");
                 self.delayed_capture = Some(Instant::now() + delay);
@@ -290,24 +466,35 @@ impl eframe::App for App {
             if event.state == HotKeyState::Pressed
                 && let Some(action) = Action::from_hotkey_id(event.id)
             {
-                self.on_action(action);
+                self.on_action(ctx, action);
             }
         }
         while let Ok(event) = self.menu_events.try_recv() {
             if event.id == self.quit_id {
+                self.quitting = true;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            } else if event.id == *self.show_editor_item.id() {
+                show_window(ctx);
             } else if event.id == *self.cancel_delay_item.id() {
                 self.cancel_delayed_capture();
             }
         }
         while let Ok(msg) = self.saved_rx.try_recv() {
-            self.status = Some(msg);
+            self.set_status(&msg);
+        }
+        // Closing the window hides it to the tray; Quit in the tray menu really quits.
+        if ctx.input(|i| i.viewport().close_requested()) && !self.quitting {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
         }
         if let Some(at) = self.delayed_capture {
             let now = Instant::now();
             if now >= at {
                 self.cancel_delay_item.set_enabled(false);
                 self.open_overlay();
+                if self.overlay.is_none() && std::mem::take(&mut self.restore_editor) {
+                    show_window(ctx);
+                }
             } else {
                 ctx.request_repaint_after(at - now);
             }
@@ -317,40 +504,62 @@ impl eframe::App for App {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let mut cancel_delay = false;
-        egui::CentralPanel::default().show(ui, |ui| {
+        let Self {
+            editor,
+            registered,
+            delayed_capture,
+            status,
+            ..
+        } = self;
+        let actions = editor.show(ui, |ui| {
             ui.heading("Screen Clone is running");
-            ui.label("Hotkeys:");
-            for (action, result) in &self.registered {
+            ui.add_space(8.0);
+            ui.label("Capture with a hotkey, then annotate here.");
+            ui.add_space(12.0);
+            for (action, result) in registered.iter() {
                 let state = match result {
                     Ok(()) => action.default_hotkey().to_string(),
                     Err(e) => format!("unavailable: {e}"),
                 };
                 ui.label(format!("{}: {state}", action.label()));
             }
-            if let Some(at) = self.delayed_capture {
+            if let Some(at) = delayed_capture {
                 let left = at.saturating_duration_since(Instant::now());
-                ui.horizontal(|ui| {
-                    ui.label(format!("Capturing in {:.0} s…", left.as_secs_f32().ceil()));
-                    cancel_delay = ui.button("Cancel").clicked();
-                });
+                ui.add_space(8.0);
+                ui.label(format!("Capturing in {:.0} s…", left.as_secs_f32().ceil()));
+                cancel_delay = ui.button("Cancel").clicked();
                 ui.ctx().request_repaint_after(Duration::from_millis(250));
             }
-            if let Some(s) = &self.status {
-                ui.separator();
-                ui.label(s);
+            if let Some(s) = status {
+                ui.add_space(12.0);
+                ui.label(s.as_str());
             }
         });
+        let ctx = ui.ctx().clone();
+        for a in actions {
+            self.on_editor_action(&ctx, a);
+        }
         if cancel_delay {
             self.cancel_delayed_capture();
         }
         if let Some(overlay) = &mut self.overlay {
-            overlay.show(ui.ctx());
+            overlay.show(&ctx);
         }
         // An outcome reached inside the overlay this frame is handled on the next pass.
         if self.overlay.as_ref().is_some_and(|o| o.outcome().is_some()) {
-            ui.ctx().request_repaint();
+            ctx.request_repaint();
         }
     }
+}
+
+/// How long the editor is given to disappear before a capture started from it freezes the screen.
+const HIDE_BEFORE_CAPTURE: Duration = Duration::from_millis(250);
+
+/// Shows, restores and focuses the main (editor) window.
+fn show_window(ctx: &egui::Context) {
+    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
 }
 
 /// A 32 px rounded violet square in the accent colour, until there is a real icon.
@@ -368,4 +577,23 @@ fn tray_icon_image() -> Result<Icon> {
         }
     }
     Icon::from_rgba(rgba, N, N).context("building the tray icon image")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> Result<Args> {
+        Args::parse(args.iter().map(|s| (*s).to_owned()))
+    }
+
+    #[test]
+    fn parses_arguments() {
+        assert_eq!(parse(&[]).unwrap(), Args::default());
+        let a = parse(&["--capture", "--open", "x.png"]).unwrap();
+        assert!(a.capture);
+        assert_eq!(a.open, Some(PathBuf::from("x.png")));
+        assert!(parse(&["--open"]).is_err());
+        assert!(parse(&["--bogus"]).is_err());
+    }
 }
