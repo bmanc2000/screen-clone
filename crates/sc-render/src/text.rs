@@ -32,8 +32,9 @@ const SYSTEM_FONTS: &[(&str, &str, &str)] = &[
 #[derive(Clone)]
 pub struct FontBook {
     fallback: FontArc,
-    /// Where to look for system fonts; `None` uses only the bundled font (for reproducible tests).
-    system_dir: Option<PathBuf>,
+    /// Where to look for font files, in order; empty uses only the bundled font (for
+    /// reproducible tests).
+    system_dirs: Vec<PathBuf>,
     cache: Arc<Mutex<FontCache>>,
 }
 
@@ -43,7 +44,7 @@ type FontCache = HashMap<(String, bool), Option<FontArc>>;
 impl std::fmt::Debug for FontBook {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("FontBook")
-            .field("system_dir", &self.system_dir)
+            .field("system_dirs", &self.system_dirs)
             .finish_non_exhaustive()
     }
 }
@@ -57,18 +58,49 @@ impl FontBook {
         Self {
             fallback: FontArc::try_from_slice(epaint_default_fonts::UBUNTU_LIGHT)
                 .expect("the bundled font parses"),
-            system_dir: None,
+            system_dirs: Vec::new(),
             cache: Arc::default(),
         }
     }
 
-    /// Windows fonts from `%WINDIR%\Fonts` when the family is known, else the bundled font.
+    /// Windows fonts from `%WINDIR%\Fonts` and the per-user `%LOCALAPPDATA%\Microsoft\Windows\Fonts`
+    /// when the family is known, else the bundled font.
     pub fn system() -> Self {
-        let dir = std::env::var_os("WINDIR").map(|w| PathBuf::from(w).join("Fonts"));
+        let mut dirs = Vec::new();
+        if let Some(w) = std::env::var_os("WINDIR") {
+            dirs.push(PathBuf::from(w).join("Fonts"));
+        }
+        if let Some(l) = std::env::var_os("LOCALAPPDATA") {
+            dirs.push(
+                PathBuf::from(l)
+                    .join("Microsoft")
+                    .join("Windows")
+                    .join("Fonts"),
+            );
+        }
         Self {
-            system_dir: dir,
+            system_dirs: dirs,
             ..Self::bundled()
         }
+    }
+
+    /// The font file used for `family`/`bold` and a stable name for it, so a UI toolkit can
+    /// load the very same font (the editor's inline text box does).
+    pub fn font_file(&self, family: &str, bold: bool) -> (String, Vec<u8>) {
+        let (font, real_bold) = self.resolve(family, bold);
+        let name = if std::ptr::eq(
+            font.font_data().as_ptr(),
+            self.fallback.font_data().as_ptr(),
+        ) {
+            "sc-bundled".to_owned()
+        } else {
+            format!(
+                "sc-{}-{}",
+                family.trim().to_lowercase(),
+                if real_bold { "bold" } else { "regular" }
+            )
+        };
+        (name, font.font_data().to_vec())
     }
 
     /// Loads `family` now, so the first render that needs it does not read the disk.
@@ -80,9 +112,9 @@ impl FontBook {
     /// The font for `family` (case-insensitive) and weight, or `None` for the fallback.
     /// The second value is true when the font really is bold.
     fn resolve(&self, family: &str, bold: bool) -> (FontArc, bool) {
-        let Some(dir) = &self.system_dir else {
+        if self.system_dirs.is_empty() {
             return (self.fallback.clone(), false);
-        };
+        }
         let key = (family.trim().to_lowercase(), bold);
         let mut cache = self
             .cache
@@ -94,7 +126,10 @@ impl FontBook {
                 let (_, regular, bold_file) =
                     SYSTEM_FONTS.iter().find(|(name, ..)| *name == key.0)?;
                 let file = if bold { bold_file } else { regular };
-                let bytes = std::fs::read(dir.join(file)).ok()?;
+                let bytes = self
+                    .system_dirs
+                    .iter()
+                    .find_map(|d| std::fs::read(d.join(file)).ok())?;
                 FontArc::try_from_vec(bytes).ok()
             })
             .clone();
@@ -329,6 +364,13 @@ mod tests {
         let l = layout("", 100.0);
         assert_eq!(l.size().0, 0.0);
         assert!(l.path(0.0, 0.0).is_none());
+    }
+
+    #[test]
+    fn font_files_are_named_by_what_was_loaded() {
+        let (name, bytes) = FontBook::bundled().font_file("Segoe UI", true);
+        assert_eq!(name, "sc-bundled");
+        assert_eq!(bytes, epaint_default_fonts::UBUNTU_LIGHT);
     }
 
     #[test]

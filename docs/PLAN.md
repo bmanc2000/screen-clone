@@ -227,6 +227,49 @@ Notes:
     "Show editor" flow; the app was started with `--open` and `--capture` and ran without
     errors until stopped.
 
+- 2026-12-19 (review fixes, separate review agent): all 9 findings and the nits addressed.
+  - Zoom is now physical pixels per image pixel (`View::zoom`), so 100 % and fit are true 1:1
+    at any Windows scale; the image origin snaps to the physical pixel grid. Tests cover zoom
+    ≠ 1, pan, and 150 % scaling.
+  - A new capture no longer drops unsaved annotations: if the open image `is_edited()`, it is
+    exported as `<name>_edited.png` in the library first (toast shows the path). `is_edited()`
+    now compares against the last saved/exported document, so it clears after Save as/Export
+    and after undoing back to it.
+  - Text boxes refit their height (in the same undo step) after a restyle, a resize or an
+    edit; `EditorState` now owns the text measurer.
+  - Canvas layers: a static tile (base pixels + all objects but the one being dragged or
+    slider-edited) re-rendered only when those objects or the zoom step change, at screen
+    resolution when zoomed out (capped at 1:1), plus a small active tile around the dragged
+    object with everything overlapping it in z-order. Tiles include the base pixels, so
+    highlights multiply correctly on the canvas. Timing on a 3840×2160 image with 30 shapes
+    (`cargo test -p sc-app layer_timing -- --ignored --nocapture`): per pointer move, full
+    re-render + upload 60 ms debug / 35 ms release before, active tile 0.4 / 0.3 ms after;
+    static tile at fit zoom 0.25 costs 8.7 / 5.1 ms once per gesture. (The "before" figure
+    includes drawing the base, which the old transparent layer skipped.) While dragged, an
+    object is shown above the objects stacked over it only outside its tile; inside the tile
+    z-order is exact.
+  - Crop snaps to whole pixels, has a 4 px minimum, and a click without a drag keeps the
+    draft; Enter never clears an applied crop.
+  - The inline text box uses the same font file as the renderer (registered with egui per
+    family/weight; usable from the frame after first use). Faked bold (no bold file) still
+    shows regular while typing.
+  - New capture from the editor: the window is excluded from screen captures with
+    `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)` (FFI in `sc-capture`); the 250 ms hide
+    stays only as a fallback if that call fails. Side effect: other screenshot tools cannot
+    capture the editor window either.
+  - `licenses/` (UFL 1.0, Hack, emoji-icon-font MIT) and `THIRD_PARTY_NOTICES.md` added.
+  - Nits: arrow-key nudges are ignored while a widget has focus, and a held key is one undo
+    step; a curved arrow's head uses the chord when the control point sits on the tip; fonts
+    are also looked up in `%LOCALAPPDATA%\Microsoft\Windows\Fonts`; the theme preference
+    persists in `%APPDATA%\ScreenClone\theme.txt` (written on a background thread); object
+    validation rejects negative stroke width, non-positive font size and opacity outside 0–1.
+  - New tests: typing V/X/Delete in a text box types instead of switching tools or deleting
+    (kittest); undo during an active drag; export pixel alignment after a crop; text grows with
+    font size and refits on resize; crop snapping/minimum/stray click; nudge merging; saved
+    marker; region rendering over the base (highlight multiply matches the export).
+  - Not verified by hand: the capture exclusion during a real capture (the call returned
+    success on this machine), and the egui text box matching rendered line breaks exactly.
+
 ## M3 `.scln` and library
 
 - [ ] `sc-format` writer and reader, atomic save, version checks

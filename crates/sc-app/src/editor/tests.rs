@@ -174,6 +174,98 @@ fn export_buttons_and_shortcuts_raise_actions() {
 }
 
 #[test]
+fn typing_in_a_text_box_does_not_trigger_shortcuts() {
+    let mut h = harness();
+    // A shape that Delete would remove if the shortcut fired.
+    h.key_press(Key::R);
+    h.run();
+    let (a, b) = (screen(&h, 20.0, 20.0), screen(&h, 80.0, 80.0));
+    drag(&mut h, a, b);
+    assert_eq!(objects(&h), 1);
+    h.key_press(Key::T);
+    h.run();
+    let at = screen(&h, 150.0, 150.0);
+    h.drag_at(at);
+    h.run();
+    h.drop_at(at);
+    h.run();
+    h.run();
+    assert!(h.state().editor.state().unwrap().text_edit().is_some());
+    for (key, text) in [(Key::V, "v"), (Key::X, "x")] {
+        h.event(egui::Event::Text(text.into()));
+        h.key_press(key);
+        h.run();
+    }
+    h.key_press(Key::Delete);
+    h.run();
+    let st = h.state().editor.state().unwrap();
+    assert_eq!(
+        st.tool(),
+        Tool::Text,
+        "V and X were typed, not tool switches"
+    );
+    assert_eq!(st.text_edit().unwrap().text, "vx");
+    assert_eq!(objects(&h), 1, "Delete edited the text, not the shape");
+}
+
+/// Times the old approach (re-render every annotation over the whole canvas on each pointer
+/// move) against the layered one (re-render a tile around the dragged object) on a 4K capture.
+#[test]
+#[ignore = "manual: prints layer timings; run with --release for representative numbers"]
+fn layer_timing() {
+    use sc_core::{Document, Object, Rect, ShapeKind, Size};
+    use sc_render::PixelRect;
+    use std::time::Instant;
+    let (w, h) = (3840, 2160);
+    let img = image::RgbaImage::from_pixel(w, h, image::Rgba([200, 210, 220, 255]));
+    let mut doc = Document::new(Size::new(w, h));
+    for i in 0..30u8 {
+        let f = f32::from(i);
+        doc.objects.push(Object::new(ObjectKind::Shape {
+            rect: Rect::new(100.0 + f * 120.0, 100.0 + f * 60.0, 200.0, 120.0),
+            shape: ShapeKind::Rectangle,
+        }));
+    }
+    let fonts = FontBook::bundled();
+    let pixels = sc_render::premultiplied(&img).unwrap();
+    let full = PixelRect::covering(doc.visible_rect(), w, h).unwrap();
+    let time = |label: &str, f: &dyn Fn()| {
+        let start = Instant::now();
+        for _ in 0..5 {
+            f();
+        }
+        println!(
+            "{label}: {:.1} ms",
+            start.elapsed().as_secs_f64() * 1000.0 / 5.0
+        );
+    };
+    let upload = |pm: &sc_render::Pixmap| {
+        let _ = egui::ColorImage::from_rgba_premultiplied(
+            [pm.width() as usize, pm.height() as usize],
+            pm.data(),
+        );
+    };
+    time("before: full-res layer of every object per move", &|| {
+        let pm = sc_render::render_region(&doc, &pixels, full, 1.0, &fonts, &|_| true).unwrap();
+        upload(&pm);
+    });
+    let active = &doc.objects[15];
+    let around = PixelRect::covering(sc_render::paint_bounds(active), w, h).unwrap();
+    time("after: tile around the dragged object per move", &|| {
+        let pm = sc_render::render_region(&doc, &pixels, around, 1.0, &fonts, &|_| true).unwrap();
+        upload(&pm);
+    });
+    time(
+        "after: static layer at fit zoom (0.25), once per drag",
+        &|| {
+            let pm =
+                sc_render::render_region(&doc, &pixels, full, 0.25, &fonts, &|_| true).unwrap();
+            upload(&pm);
+        },
+    );
+}
+
+#[test]
 #[ignore = "manual: writes editor screenshots to SC_SHOT_DIR (default: the temp folder)"]
 fn screenshot() {
     let dir =

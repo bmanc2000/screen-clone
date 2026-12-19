@@ -217,9 +217,16 @@ fn line_parts(s: &Style, start: Point, end: Point, control: Option<Point>) -> Pa
     let total = (end.x - start.x).hypot(end.y - start.y);
     // Heads take at most 40 % of the arrow each so very short arrows still show a shaft.
     let head_len = len.min(total * 0.4);
+    // A head points along the curve's tangent: from the control point, unless the control
+    // sits on the tip, in which case the chord gives the direction.
+    let toward = |tip: Point, other: Point| {
+        control
+            .filter(|c| (c.x - tip.x).hypot(c.y - tip.y) > 1e-3)
+            .unwrap_or(other)
+    };
     for (cap, tip, from, shaft) in [
-        (s.end_cap, end, control.unwrap_or(start), &mut shaft_end),
-        (s.start_cap, start, control.unwrap_or(end), &mut shaft_start),
+        (s.end_cap, end, toward(end, start), &mut shaft_end),
+        (s.start_cap, start, toward(start, end), &mut shaft_start),
     ] {
         match cap {
             LineCap::None => {}

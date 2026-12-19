@@ -145,6 +145,54 @@ pub fn preference_label(p: ThemePreference) -> &'static str {
     }
 }
 
+/// `%APPDATA%\ScreenClone\theme.txt`, holding `system`, `dark` or `light`.
+fn preference_path() -> Option<std::path::PathBuf> {
+    directories::BaseDirs::new().map(|d| d.config_dir().join("ScreenClone").join("theme.txt"))
+}
+
+pub fn preference_name(p: ThemePreference) -> &'static str {
+    match p {
+        ThemePreference::System => "system",
+        ThemePreference::Dark => "dark",
+        ThemePreference::Light => "light",
+    }
+}
+
+pub fn parse_preference(s: &str) -> Option<ThemePreference> {
+    match s.trim() {
+        "system" => Some(ThemePreference::System),
+        "dark" => Some(ThemePreference::Dark),
+        "light" => Some(ThemePreference::Light),
+        _ => None,
+    }
+}
+
+/// The saved theme preference, read at startup (a few bytes, before the first frame).
+pub fn load_preference() -> Option<ThemePreference> {
+    parse_preference(&std::fs::read_to_string(preference_path()?).ok()?)
+}
+
+/// Saves the preference on a background thread, so the UI never waits on the disk.
+pub fn save_preference(p: ThemePreference) {
+    let Some(path) = preference_path() else {
+        return;
+    };
+    let spawned = std::thread::Builder::new()
+        .name("save-theme".into())
+        .spawn(move || {
+            let written = path
+                .parent()
+                .map_or(Ok(()), std::fs::create_dir_all)
+                .and_then(|()| std::fs::write(&path, preference_name(p)));
+            if let Err(e) = written {
+                tracing::warn!(path = %path.display(), error = %e, "could not save the theme");
+            }
+        });
+    if let Err(e) = spawned {
+        tracing::warn!(error = %e, "could not save the theme");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -163,6 +211,19 @@ mod tests {
         let l = visuals(Theme::Light);
         assert!(!l.dark_mode);
         assert_eq!(l.extreme_bg_color, LIGHT.bg);
+    }
+
+    #[test]
+    fn preference_names_round_trip() {
+        for p in [
+            ThemePreference::System,
+            ThemePreference::Dark,
+            ThemePreference::Light,
+        ] {
+            assert_eq!(parse_preference(preference_name(p)), Some(p));
+        }
+        assert_eq!(parse_preference("dark\n"), Some(ThemePreference::Dark));
+        assert_eq!(parse_preference("purple"), None);
     }
 
     #[test]

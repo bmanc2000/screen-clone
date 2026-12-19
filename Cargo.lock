@@ -3646,6 +3646,7 @@ dependencies = [
  "global-hotkey",
  "image",
  "jiff",
+ "raw-window-handle",
  "rfd",
  "sc-capture",
  "sc-core",

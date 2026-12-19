@@ -54,15 +54,29 @@ pub struct Export {
 struct OpenImage {
     state: EditorState,
     image: Arc<image::RgbaImage>,
+    /// The image premultiplied, for rendering canvas tiles. `None` only for an empty image.
+    pixels: Option<sc_render::Pixmap>,
     name: String,
     base: TextureHandle,
 }
 
-/// The annotation texture and the document area it covers.
+/// A rendered tile of the canvas (base pixels plus annotations) and the document area it
+/// covers.
 struct Layer {
     texture: TextureHandle,
     area: Rect,
-    key: (u64, Option<sc_core::ObjectId>),
+}
+
+/// The two annotation layers. The static one holds every object except the one a gesture is
+/// changing, and is re-rendered only when those objects (or the zoom level) change; the active
+/// one is a small tile around the object being dragged, re-rendered on every move.
+#[derive(Default)]
+struct Layers {
+    static_layer: Option<Layer>,
+    /// What the static layer was rendered from: the objects it includes and the scale.
+    static_key: Option<(Vec<Object>, u32)>,
+    active: Option<Layer>,
+    active_key: Option<(u64, u32)>,
 }
 
 /// The editor window's state.
@@ -70,14 +84,14 @@ pub struct Editor {
     open: Option<OpenImage>,
     fonts: FontBook,
     view: View,
-    layer: Option<Layer>,
-    /// Revision with no annotations to draw (so no layer), to skip re-checking.
-    empty_layer_key: Option<(u64, Option<sc_core::ObjectId>)>,
+    layers: Layers,
     mapping: Option<Mapping>,
     status: Option<(String, Instant)>,
     title: String,
     /// The text box that has been given keyboard focus.
     focused_text: Option<sc_core::ObjectId>,
+    /// Fonts already handed to egui for the inline text box, by name.
+    egui_fonts: std::collections::HashSet<String>,
 }
 
 impl std::fmt::Debug for Editor {
@@ -103,12 +117,12 @@ impl Editor {
             open: None,
             fonts,
             view: View::default(),
-            layer: None,
-            empty_layer_key: None,
+            layers: Layers::default(),
             mapping: None,
             status: None,
             title: String::new(),
             focused_text: None,
+            egui_fonts: std::collections::HashSet::new(),
         }
     }
 
@@ -121,16 +135,32 @@ impl Editor {
             TextureOptions::LINEAR,
         );
         let doc = Document::new(size);
+        let fonts = self.fonts.clone();
+        let measure: state::Measure =
+            Arc::new(move |s: &Style, t: &str, w: f32| sc_render::measure_text(&fonts, s, t, w));
+        let pixels = sc_render::premultiplied(&image);
         self.open = Some(OpenImage {
-            state: EditorState::new(doc),
+            state: EditorState::new(doc, measure),
             image: Arc::new(image),
+            pixels,
             name,
             base,
         });
         self.view = View::default();
-        self.layer = None;
-        self.empty_layer_key = None;
+        self.layers = Layers::default();
         self.focused_text = None;
+    }
+
+    /// True when the open image has edits that were not saved or exported.
+    pub fn is_edited(&self) -> bool {
+        self.open.as_ref().is_some_and(|o| o.state.is_edited())
+    }
+
+    /// Marks `doc` as saved if it belongs to the image still open (named `name`).
+    pub fn mark_saved(&mut self, name: &str, doc: Document) {
+        if let Some(o) = self.open.as_mut().filter(|o| o.name == name) {
+            o.state.mark_saved(doc);
+        }
     }
 
     #[cfg(test)]
@@ -140,9 +170,8 @@ impl Editor {
 
     /// The document to export, with any text being typed committed first.
     pub fn export(&mut self) -> Option<Export> {
-        let measure = self.measurer();
         let open = self.open.as_mut()?;
-        open.state.commit_text(&measure);
+        open.state.commit_text();
         Some(Export {
             doc: open.state.doc().clone(),
             image: Arc::clone(&open.image),
@@ -158,11 +187,6 @@ impl Editor {
     #[cfg(test)]
     pub fn mapping(&self) -> Option<Mapping> {
         self.mapping
-    }
-
-    fn measurer(&self) -> impl Fn(&Style, &str, f32) -> (f32, f32) + use<> {
-        let fonts = self.fonts.clone();
-        move |s: &Style, t: &str, w: f32| sc_render::measure_text(&fonts, s, t, w)
     }
 
     /// Draws the whole editor into `ui`. `empty` fills the canvas when nothing is open.
@@ -225,8 +249,15 @@ impl Editor {
             .frame(egui::Frame::new().fill(t.bg))
             .show(ui, |ui| self.canvas(ui));
 
-        // Slider and canvas gestures merge edits only while the pointer is held.
-        if !ui.input(|i| i.pointer.any_down())
+        // Slider and canvas gestures merge edits only while the pointer is held, and arrow-key
+        // nudges only while a key is held.
+        let arrows = [
+            Key::ArrowLeft,
+            Key::ArrowRight,
+            Key::ArrowUp,
+            Key::ArrowDown,
+        ];
+        if !ui.input(|i| i.pointer.any_down() || arrows.iter().any(|k| i.key_down(*k)))
             && let Some(o) = &mut self.open
         {
             o.state.seal();
@@ -247,8 +278,9 @@ impl Editor {
     }
 
     fn shortcuts(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
-        let measure = self.measurer();
         let typing = ui.ctx().egui_wants_keyboard_input();
+        // A focused slider or other widget uses the arrow keys itself.
+        let widget_focused = ui.ctx().memory(|m| m.focused().is_some());
         let shortcut = |m: Modifiers, k: Key| KeyboardShortcut::new(m, k);
         let ctrl_shift = Modifiers::COMMAND | Modifiers::SHIFT;
         ui.input_mut(|i| {
@@ -275,10 +307,10 @@ impl Editor {
             if i.consume_shortcut(&shortcut(ctrl_shift, Key::Z))
                 || i.consume_shortcut(&shortcut(Modifiers::COMMAND, Key::Y))
             {
-                st.redo(&measure);
+                st.redo();
             }
             if i.consume_shortcut(&shortcut(Modifiers::COMMAND, Key::Z)) {
-                st.undo(&measure);
+                st.undo();
             }
             if i.consume_shortcut(&shortcut(Modifiers::COMMAND, Key::Num0)) {
                 zoom_to = Some(0.0);
@@ -295,7 +327,7 @@ impl Editor {
                     _ => Key::X,
                 };
                 if i.consume_key(Modifiers::NONE, key) {
-                    st.set_tool(tool, &measure);
+                    st.set_tool(tool);
                 }
             }
             if i.consume_key(Modifiers::NONE, Key::Delete)
@@ -304,10 +336,13 @@ impl Editor {
                 st.delete_selected();
             }
             if i.consume_key(Modifiers::NONE, Key::Escape) {
-                st.escape(&measure);
+                st.escape();
             }
             if i.consume_key(Modifiers::NONE, Key::Enter) {
                 st.apply_crop();
+            }
+            if widget_focused {
+                return;
             }
             let step = if i.modifiers.shift { 10.0 } else { 1.0 };
             for (key, dx, dy) in [
@@ -331,7 +366,6 @@ impl Editor {
     }
 
     fn top_bar(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
-        let measure = self.measurer();
         let has_doc = self.open.is_some();
         ui.horizontal_centered(|ui| {
             if icon_text_button(ui, Icon::Library, "Library", false).clicked() {
@@ -350,7 +384,7 @@ impl Editor {
                     .inner
                     .clicked()
                 {
-                    st.undo(&measure);
+                    st.undo();
                 }
                 if ui
                     .add_enabled_ui(st.can_redo(), |ui| {
@@ -359,7 +393,7 @@ impl Editor {
                     .inner
                     .clicked()
                 {
-                    st.redo(&measure);
+                    st.redo();
                 }
                 ui.add_space(8.0);
                 let zoom = self.view.zoom;
@@ -431,7 +465,6 @@ impl Editor {
     }
 
     fn tool_rail(&mut self, ui: &mut Ui) {
-        let measure = self.measurer();
         let Some(open) = &mut self.open else { return };
         ui.vertical_centered(|ui| {
             ui.spacing_mut().item_spacing.y = 6.0;
@@ -445,7 +478,7 @@ impl Editor {
                 };
                 let label = format!("{} ({})", tool.label(), tool.shortcut());
                 if icon_button(ui, icon, &label, 40.0, open.state.tool() == tool).clicked() {
-                    open.state.set_tool(tool, &measure);
+                    open.state.set_tool(tool);
                 }
             }
         });
@@ -792,12 +825,12 @@ impl Editor {
 
     #[allow(clippy::too_many_lines)] // input, then painting, in frame order
     fn canvas(&mut self, ui: &mut Ui) {
-        let measure = self.measurer();
         let t = *theme::tokens(ui.ctx().theme());
         let area = ui.max_rect();
         let Some(open) = &mut self.open else { return };
         let shown = view::rect(open.state.shown_rect());
-        let mut m = self.view.mapping(area, shown);
+        let ppp = ui.ctx().pixels_per_point();
+        let mut m = self.view.mapping(area, shown, ppp);
         let resp = ui.interact(area, ui.scope_id().with("canvas"), Sense::click_and_drag());
 
         // Zoom (Ctrl+wheel, pinch) and scroll-to-pan.
@@ -816,7 +849,7 @@ impl Editor {
             } else if scroll != Vec2::ZERO {
                 self.view.pan_by(scroll);
             }
-            m = self.view.mapping(area, shown);
+            m = self.view.mapping(area, shown, ppp);
         }
 
         // Pointer: Space+drag or middle-drag pans; otherwise the tool handles it.
@@ -832,14 +865,14 @@ impl Editor {
             || (space && resp.dragged_by(PointerButton::Primary));
         if panning {
             self.view.pan_by(resp.drag_delta());
-            m = self.view.mapping(area, shown);
+            m = self.view.mapping(area, shown, ppp);
         } else if !space {
             let doc_at = |p: Pos2| view::point(m.to_doc(p));
             if pressed
                 && resp.hovered()
                 && let Some(p) = ui.input(|i| i.pointer.press_origin())
             {
-                open.state.pointer_down(doc_at(p), m.px(), &measure);
+                open.state.pointer_down(doc_at(p), m.px());
             }
             if resp.dragged_by(PointerButton::Primary)
                 && let Some(p) = latest
@@ -892,14 +925,27 @@ impl Editor {
             pos2(shown.max.x / cw, shown.max.y / ch),
         );
         painter.image(open.base.id(), img_rect, uv, Color32::WHITE);
-        refresh_layer(
-            &mut self.layer,
-            &mut self.empty_layer_key,
-            ui.ctx(),
-            &open.state,
-            &self.fonts,
-        );
-        if let Some(layer) = &self.layer {
+        // Slider drags change the selection without a canvas gesture; treat it as active then.
+        let active = open.state.active_object().or_else(|| {
+            ui.input(|i| i.pointer.any_down())
+                .then(|| open.state.selected().map(|o| o.id))
+                .flatten()
+        });
+        if let Some(pixels) = &open.pixels {
+            refresh_layers(
+                &mut self.layers,
+                ui.ctx(),
+                &open.state,
+                pixels,
+                &self.fonts,
+                layer_scale(m.physical_zoom()),
+                active,
+            );
+        }
+        for layer in [&self.layers.static_layer, &self.layers.active]
+            .into_iter()
+            .flatten()
+        {
             painter.with_clip_rect(img_rect.intersect(area)).image(
                 layer.texture.id(),
                 m.rect_to_screen(layer.area),
@@ -1003,26 +1049,29 @@ impl Editor {
 
     /// The inline text box for the text being typed.
     fn text_overlay(&mut self, ui: &mut Ui, m: &Mapping) {
-        let measure = self.measurer();
         let Some(open) = &mut self.open else { return };
-        let Some(te) = open.state.text_edit_mut() else {
+        let Some((style, text, rect)) = open
+            .state
+            .text_edit()
+            .map(|t| (t.style.clone(), t.text.clone(), t.rect))
+        else {
             self.focused_text = None;
             return;
         };
-        let pad = if te.style.fill.a > 0 {
+        let pad = if style.fill.a > 0 {
             sc_render::TEXT_PADDING
         } else {
             0.0
         };
-        let (_, h) = measure(&te.style, &te.text, te.rect.width);
+        let (_, h) = open.state.measure(&style, &text, rect.width);
         let doc_rect = egui::Rect::from_min_size(
-            pos2(te.rect.x, te.rect.y),
-            vec2(te.rect.width, h.max(te.style.font_size)),
+            pos2(rect.x, rect.y),
+            vec2(rect.width, h.max(style.font_size)),
         );
         let r = m.rect_to_screen(doc_rect);
-        if te.style.fill.a > 0 {
+        if style.fill.a > 0 {
             ui.painter()
-                .rect_filled(r, CornerRadius::same(6), c32(te.style.fill));
+                .rect_filled(r, CornerRadius::same(6), c32(style.fill));
         }
         ui.painter().rect_stroke(
             r.expand(2.0),
@@ -1030,23 +1079,30 @@ impl Editor {
             Stroke::new(1.0, theme::tokens(ui.ctx().theme()).accent),
             StrokeKind::Outside,
         );
-        let font = egui::FontId::proportional((te.style.font_size * m.zoom).max(4.0));
+        // Type in the same font file the renderer uses, so glyphs and line breaks match.
+        let family = text_family(ui.ctx(), &self.fonts, &mut self.egui_fonts, &style);
+        let font = egui::FontId::new((style.font_size * m.zoom).max(4.0), family);
         #[allow(clippy::cast_possible_truncation)] // clamped to i8's range
         let margin = (pad * m.zoom).round().clamp(0.0, 127.0) as i8;
+        let Some(te) = open.state.text_edit_mut() else {
+            return;
+        };
         let edit = egui::TextEdit::multiline(&mut te.text)
             .font(font)
-            .text_color(c32(te.style.stroke))
+            .text_color(c32(style.stroke))
             .frame(egui::Frame::NONE)
             .margin(egui::Margin::same(margin))
             .desired_width(r.width())
             .desired_rows(1);
         let id = te.id;
         let resp = ui.put(r, edit);
+        ui.ctx()
+            .accesskit_node_builder(resp.id, |b| b.set_label("Annotation text"));
         if self.focused_text != Some(id) {
             resp.request_focus();
             self.focused_text = Some(id);
         } else if resp.lost_focus() {
-            open.state.commit_text(&measure);
+            open.state.commit_text();
             self.focused_text = None;
         }
     }
@@ -1079,68 +1135,134 @@ fn slider_row(
     dragged
 }
 
-/// Renders the annotation layer again when the document or the text being edited changed.
-fn refresh_layer(
-    layer: &mut Option<Layer>,
-    empty_key: &mut Option<(u64, Option<sc_core::ObjectId>)>,
+/// The egui font family holding the same font file `sc-render` uses for `style`. A font is
+/// registered with egui the first time it is needed and is usable from the next frame; until
+/// then the default proportional font stands in.
+fn text_family(
+    ctx: &egui::Context,
+    fonts: &FontBook,
+    registered: &mut std::collections::HashSet<String>,
+    style: &Style,
+) -> egui::FontFamily {
+    let (name, bytes) = fonts.font_file(&style.font_family, style.bold);
+    let family = egui::FontFamily::Name(name.as_str().into());
+    if registered.insert(name.clone()) {
+        ctx.add_font(egui::epaint::text::FontInsert::new(
+            &name,
+            egui::FontData::from_owned(bytes),
+            vec![egui::epaint::text::InsertFontFamily {
+                family: family.clone(),
+                priority: egui::epaint::text::FontPriority::Highest,
+            }],
+        ));
+    }
+    if ctx.fonts(|f| f.families().contains(&family)) {
+        family
+    } else {
+        egui::FontFamily::Proportional
+    }
+}
+
+/// Layer resolution, in output pixels per document pixel: screen resolution when zoomed out
+/// (rounded up to 1/32 so window resizes do not re-render every frame), never above 1:1.
+fn layer_scale(physical_zoom: f32) -> f32 {
+    ((physical_zoom * 32.0).ceil() / 32.0).clamp(1.0 / 32.0, 1.0)
+}
+
+/// Re-renders whichever layers are out of date; see [`Layers`].
+fn refresh_layers(
+    layers: &mut Layers,
     ctx: &egui::Context,
     st: &EditorState,
+    pixels: &sc_render::Pixmap,
     fonts: &FontBook,
+    scale: f32,
+    active: Option<sc_core::ObjectId>,
 ) {
     let skip = st.text_edit().map(|t| t.id);
-    let key = (st.revision(), skip);
-    if layer.as_ref().is_some_and(|l| l.key == key) || *empty_key == Some(key) {
-        return;
-    }
     let doc = st.doc();
-    let covered = doc
-        .objects
-        .iter()
-        .filter(|o| !o.hidden && Some(o.id) != skip)
-        .map(sc_render::paint_bounds)
-        .reduce(|a, b| a.union(&b));
-    let area = covered.and_then(|r| PixelRect::covering(r, doc.canvas.width, doc.canvas.height));
-    let Some(area) = area else {
-        *layer = None;
-        *empty_key = Some(key);
+    let (w, h) = (doc.canvas.width, doc.canvas.height);
+    let scale_key = scale.to_bits();
+    let in_static = |o: &Object| !o.hidden && Some(o.id) != skip && Some(o.id) != active;
+
+    let fresh = layers.static_key.as_ref().is_some_and(|(objs, k)| {
+        *k == scale_key && objs.iter().eq(doc.objects.iter().filter(|o| in_static(o)))
+    });
+    if !fresh {
+        let objs: Vec<Object> = doc
+            .objects
+            .iter()
+            .filter(|o| in_static(o))
+            .cloned()
+            .collect();
+        let area = objs
+            .iter()
+            .map(sc_render::paint_bounds)
+            .reduce(|a, b| a.union(&b))
+            .and_then(|r| PixelRect::covering(r, w, h));
+        let old = layers.static_layer.take();
+        layers.static_layer = area.and_then(|a| {
+            let pm = sc_render::render_region(doc, pixels, a, scale, fonts, &in_static)?;
+            upload(ctx, "editor-static", old, &pm, a)
+        });
+        layers.static_key = Some((objs, scale_key));
+    }
+
+    let Some(o) = active.and_then(|id| doc.object(id)).filter(|o| !o.hidden) else {
+        layers.active = None;
+        layers.active_key = None;
         return;
     };
+    let key = (st.revision(), scale_key);
+    if layers.active_key == Some(key) {
+        return;
+    }
+    // Everything overlapping the active object is drawn in z-order, so stacking and blend
+    // modes stay right while it moves.
+    let all = |x: &Object| !x.hidden && Some(x.id) != skip;
+    let old = layers.active.take();
+    layers.active = PixelRect::covering(sc_render::paint_bounds(o), w, h).and_then(|a| {
+        let pm = sc_render::render_region(doc, pixels, a, scale, fonts, &all)?;
+        upload(ctx, "editor-active", old, &pm, a)
+    });
+    layers.active_key = Some(key);
+}
+
+/// Puts a rendered tile into a texture, reusing `old`'s texture when there is one.
+fn upload(
+    ctx: &egui::Context,
+    name: &str,
+    old: Option<Layer>,
+    pm: &sc_render::Pixmap,
+    area: PixelRect,
+) -> Option<Layer> {
     let max = ctx.input(|i| i.max_texture_side);
-    if area.width as usize > max || area.height as usize > max {
+    let size = [pm.width() as usize, pm.height() as usize];
+    if size[0] > max || size[1] > max {
         tracing::warn!(
             ?area,
             max,
             "annotation layer exceeds the GPU texture limit; not drawn"
         );
-        *layer = None;
-        *empty_key = Some(key);
-        return;
+        return None;
     }
-    let Some(pm) = sc_render::render_annotations(doc, area, fonts, skip) else {
-        return;
-    };
-    let image =
-        ColorImage::from_rgba_premultiplied([area.width as usize, area.height as usize], pm.data());
+    let image = ColorImage::from_rgba_premultiplied(size, pm.data());
     #[allow(clippy::cast_precision_loss)]
     let rect = Rect::from_min_size(
         pos2(area.x as f32, area.y as f32),
         vec2(area.width as f32, area.height as f32),
     );
-    match layer {
-        Some(l) => {
+    Some(match old {
+        Some(mut l) => {
             l.texture.set(image, TextureOptions::LINEAR);
             l.area = rect;
-            l.key = key;
+            l
         }
-        None => {
-            *layer = Some(Layer {
-                texture: ctx.load_texture("editor-layer", image, TextureOptions::LINEAR),
-                area: rect,
-                key,
-            });
-        }
-    }
-    *empty_key = None;
+        None => Layer {
+            texture: ctx.load_texture(name, image, TextureOptions::LINEAR),
+            area: rect,
+        },
+    })
 }
 
 /// The image as an egui texture, scaled down if it is larger than the GPU allows.

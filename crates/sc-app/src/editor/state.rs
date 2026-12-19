@@ -2,6 +2,8 @@
 //! as [`Command`]s on the document so every change is undoable. Coordinates are document
 //! (base-image) pixels.
 
+use std::sync::Arc;
+
 use sc_core::{
     Color, Command, Document, History, LineCap, Object, ObjectId, ObjectKind, Point, Rect,
     ShapeKind, Style,
@@ -333,8 +335,22 @@ const HIT_PX: f32 = 4.0;
 /// How far from a handle's centre, in screen pixels, a press still grabs it.
 pub const HANDLE_GRAB_PX: f32 = 7.0;
 
+/// Measures text: `(style, text, wrap width) -> (width, height)` in document pixels.
+pub type Measure = Arc<dyn Fn(&Style, &str, f32) -> (f32, f32) + Send + Sync>;
+
+/// Smallest crop, in document pixels per side.
+pub const MIN_CROP: f32 = 4.0;
+
+/// `o` with a text box's height refitted to its text at its current width and style.
+fn fit_text(mut o: Object, measure: &Measure) -> Object {
+    if let ObjectKind::Text { rect, text } = &mut o.kind {
+        let (_, h) = measure(&o.style, text, rect.width);
+        rect.height = h.max(o.style.font_size);
+    }
+    o
+}
+
 /// The editor's document and everything the tools need.
-#[derive(Debug)]
 pub struct EditorState {
     doc: Document,
     history: History,
@@ -347,11 +363,26 @@ pub struct EditorState {
     crop_draft: Option<Rect>,
     /// Bumped on every document change, so views know when to redraw.
     revision: u64,
+    /// The document as last saved or exported; edits are what differs from it.
+    saved: Document,
+    measure: Measure,
+}
+
+impl std::fmt::Debug for EditorState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EditorState")
+            .field("tool", &self.tool)
+            .field("selected", &self.selected)
+            .field("revision", &self.revision)
+            .finish_non_exhaustive()
+    }
 }
 
 impl EditorState {
-    pub fn new(doc: Document) -> Self {
+    pub fn new(doc: Document, measure: Measure) -> Self {
         Self {
+            saved: doc.clone(),
+            measure,
             doc,
             history: History::default(),
             tool: Tool::default(),
@@ -385,9 +416,30 @@ impl EditorState {
         self.history.can_redo()
     }
 
-    /// True once anything has been changed (and not all undone).
+    /// True when the document differs from the last saved or exported version (or, before
+    /// any save, from the capture as it was opened).
     pub fn is_edited(&self) -> bool {
-        self.history.can_undo()
+        self.doc != self.saved
+    }
+
+    /// Records `doc` (a snapshot taken for a save that has now succeeded) as saved.
+    pub fn mark_saved(&mut self, doc: Document) {
+        self.saved = doc;
+    }
+
+    /// The size text needs; see [`Measure`].
+    pub fn measure(&self, style: &Style, text: &str, width: f32) -> (f32, f32) {
+        (self.measure)(style, text, width)
+    }
+
+    /// The object a pointer gesture is changing right now, if any.
+    pub fn active_object(&self) -> Option<ObjectId> {
+        match &self.gesture {
+            Some(Gesture::Draw { id, .. }) => *id,
+            Some(Gesture::Move { id, .. }) => Some(*id),
+            Some(Gesture::Handle { origin, .. }) => Some(origin.id),
+            _ => None,
+        }
     }
 
     pub fn text_edit(&self) -> Option<&TextEdit> {
@@ -439,8 +491,8 @@ impl EditorState {
     }
 
     /// Switches tool, finishing any text edit and dropping an unapplied crop.
-    pub fn set_tool(&mut self, tool: Tool, measure: &impl Fn(&Style, &str, f32) -> (f32, f32)) {
-        self.commit_text(measure);
+    pub fn set_tool(&mut self, tool: Tool) {
+        self.commit_text();
         self.end_gesture();
         if tool != Tool::Crop {
             self.crop_draft = None;
@@ -450,8 +502,8 @@ impl EditorState {
         self.tool = tool;
     }
 
-    pub fn undo(&mut self, measure: &impl Fn(&Style, &str, f32) -> (f32, f32)) {
-        self.commit_text(measure);
+    pub fn undo(&mut self) {
+        self.commit_text();
         self.end_gesture();
         if self.history.undo(&mut self.doc) {
             self.revision += 1;
@@ -459,8 +511,8 @@ impl EditorState {
         }
     }
 
-    pub fn redo(&mut self, measure: &impl Fn(&Style, &str, f32) -> (f32, f32)) {
-        self.commit_text(measure);
+    pub fn redo(&mut self) {
+        self.commit_text();
         self.end_gesture();
         if self.history.redo(&mut self.doc) {
             self.revision += 1;
@@ -476,18 +528,19 @@ impl EditorState {
         }
     }
 
-    /// Moves the selection by whole pixels (arrow keys).
+    /// Moves the selection by whole pixels (arrow keys). Repeats while a key is held merge
+    /// into one undo step until [`seal`](Self::seal).
     pub fn nudge(&mut self, dx: f32, dy: f32) {
         if let Some(o) = self.selected().filter(|o| !o.locked) {
             let ids = vec![o.id];
-            self.exec(Command::Move { ids, dx, dy }, false);
+            self.exec(Command::Move { ids, dx, dy }, true);
         }
     }
 
     /// Esc: cancels a crop in progress, else clears the selection.
-    pub fn escape(&mut self, measure: &impl Fn(&Style, &str, f32) -> (f32, f32)) {
+    pub fn escape(&mut self) {
         if self.text_edit.is_some() {
-            self.commit_text(measure);
+            self.commit_text();
         } else if self.tool == Tool::Crop {
             self.crop_draft = self.doc.crop;
         } else {
@@ -497,7 +550,8 @@ impl EditorState {
 
     /// Applies the crop being drawn (Enter, or the Apply button).
     pub fn apply_crop(&mut self) {
-        if self.tool == Tool::Crop && self.crop_draft != self.doc.crop {
+        if self.tool == Tool::Crop && self.crop_draft.is_some() && self.crop_draft != self.doc.crop
+        {
             self.exec(
                 Command::Crop {
                     rect: self.crop_draft,
@@ -536,15 +590,18 @@ impl EditorState {
             return;
         }
         if let Some(o) = self.selected() {
-            let (id, slot) = (o.id, StyleSlot::of_kind(&o.kind));
+            let slot = StyleSlot::of_kind(&o.kind);
             if o.style != style {
-                self.exec(
-                    Command::Restyle {
-                        ids: vec![id],
+                // One replace, so a text box's height follows its new font size in the same
+                // undo step.
+                let new = fit_text(
+                    Object {
                         style: style.clone(),
+                        ..o.clone()
                     },
-                    merge,
+                    &self.measure,
                 );
+                self.exec(Command::Replace { objects: vec![new] }, merge);
             }
             if let Some(slot) = slot {
                 *self.styles.get_mut(slot) = style;
@@ -556,6 +613,7 @@ impl EditorState {
 
     /// Replaces the selected object with `o` (same id), e.g. to bend an arrow or change a shape.
     pub fn replace_selected(&mut self, o: Object) {
+        let o = fit_text(o, &self.measure);
         if self.selected().is_some_and(|s| s.id == o.id && *s != o) {
             self.exec(Command::Replace { objects: vec![o] }, false);
         }
@@ -602,14 +660,9 @@ impl EditorState {
 
     /// Primary button pressed at `p`. `px` is the size of one screen pixel in document pixels
     /// (1 / zoom), so tolerances stay constant on screen.
-    pub fn pointer_down(
-        &mut self,
-        p: Point,
-        px: f32,
-        measure: &impl Fn(&Style, &str, f32) -> (f32, f32),
-    ) {
+    pub fn pointer_down(&mut self, p: Point, px: f32) {
         let was_editing = self.text_edit.is_some();
-        self.commit_text(measure);
+        self.commit_text();
         self.history.seal();
         if was_editing && self.tool == Tool::Text {
             // This click only finishes the text box.
@@ -650,7 +703,7 @@ impl EditorState {
                     self.begin_text_edit(id);
                 } else {
                     let style = self.styles.text.clone();
-                    let (_, h) = measure(&style, "", DEFAULT_TEXT_WIDTH);
+                    let (_, h) = (self.measure)(&style, "", DEFAULT_TEXT_WIDTH);
                     self.selected = None;
                     self.text_edit = Some(TextEdit {
                         id: ObjectId::new(),
@@ -662,10 +715,8 @@ impl EditorState {
                 }
                 Gesture::Idle
             }
-            Tool::Crop => {
-                self.crop_draft = None;
-                Gesture::Crop { start: p }
-            }
+            // The draft only changes once the pointer moves, so a stray click keeps it.
+            Tool::Crop => Gesture::Crop { start: p },
         });
     }
 
@@ -721,12 +772,22 @@ impl EditorState {
                 }
             }
             Gesture::Handle { handle, origin } => {
-                let o = drag_handle(&origin, handle, p);
+                let o = fit_text(drag_handle(&origin, handle, p), &self.measure);
                 self.exec(Command::Replace { objects: vec![o] }, true);
             }
             Gesture::Crop { start } => {
+                if (p.x - start.x).hypot(p.y - start.y) < DRAG_THRESHOLD_PX * px {
+                    return;
+                }
+                // Whole pixels only, at least MIN_CROP on each side.
+                let snap = |q: Point| Point::new(q.x.round(), q.y.round());
                 let canvas = Document::new(self.doc.canvas).visible_rect();
-                self.crop_draft = Rect::from_points(start, p).intersect(&canvas);
+                if let Some(r) = Rect::from_points(snap(start), snap(p)).intersect(&canvas)
+                    && r.width >= MIN_CROP
+                    && r.height >= MIN_CROP
+                {
+                    self.crop_draft = Some(r);
+                }
             }
             Gesture::Idle => {}
         }
@@ -767,18 +828,22 @@ impl EditorState {
 
     /// Finishes the text edit: adds, updates or (when emptied) removes the text object.
     /// `measure(style, text, width)` gives the size the text needs, to fit the box height.
-    pub fn commit_text(&mut self, measure: &impl Fn(&Style, &str, f32) -> (f32, f32)) {
+    pub fn commit_text(&mut self) {
         let Some(t) = self.text_edit.take() else {
             return;
         };
         let empty = t.text.trim().is_empty();
-        let (_, h) = measure(&t.style, &t.text, t.rect.width);
-        let rect = Rect::new(t.rect.x, t.rect.y, t.rect.width, h.max(t.style.font_size));
-        let object = Object {
-            id: t.id,
-            style: t.style,
-            ..Object::new(ObjectKind::Text { rect, text: t.text })
-        };
+        let object = fit_text(
+            Object {
+                id: t.id,
+                style: t.style,
+                ..Object::new(ObjectKind::Text {
+                    rect: t.rect,
+                    text: t.text,
+                })
+            },
+            &self.measure,
+        );
         if t.is_new {
             if !empty
                 && self.exec(
@@ -870,11 +935,11 @@ mod tests {
     }
 
     fn editor() -> EditorState {
-        EditorState::new(Document::new(Size::new(800, 600)))
+        EditorState::new(Document::new(Size::new(800, 600)), Arc::new(measure))
     }
 
     fn drag(e: &mut EditorState, a: Point, b: Point) {
-        e.pointer_down(a, 1.0, &measure);
+        e.pointer_down(a, 1.0);
         let mid = Point::new(f32::midpoint(a.x, b.x), f32::midpoint(a.y, b.y));
         e.pointer_drag(mid, 1.0);
         e.pointer_drag(b, 1.0);
@@ -884,7 +949,7 @@ mod tests {
     #[test]
     fn drawing_an_arrow_is_one_undo_step() {
         let mut e = editor();
-        e.set_tool(Tool::Arrow, &measure);
+        e.set_tool(Tool::Arrow);
         drag(&mut e, Point::new(10.0, 10.0), Point::new(100.0, 50.0));
         assert_eq!(e.doc().objects.len(), 1);
         let ObjectKind::Arrow { start, end, .. } = e.doc().objects[0].kind else {
@@ -895,17 +960,17 @@ mod tests {
             (Point::new(10.0, 10.0), Point::new(100.0, 50.0))
         );
         assert_eq!(e.selected().map(|o| o.id), Some(e.doc().objects[0].id));
-        e.undo(&measure);
+        e.undo();
         assert_eq!(e.doc().objects, [] as [sc_core::Object; 0]);
-        e.redo(&measure);
+        e.redo();
         assert_eq!(e.doc().objects.len(), 1);
     }
 
     #[test]
     fn a_click_without_drag_draws_nothing() {
         let mut e = editor();
-        e.set_tool(Tool::Shape, &measure);
-        e.pointer_down(Point::new(5.0, 5.0), 1.0, &measure);
+        e.set_tool(Tool::Shape);
+        e.pointer_down(Point::new(5.0, 5.0), 1.0);
         e.pointer_drag(Point::new(5.5, 5.0), 1.0);
         e.pointer_up();
         assert_eq!(e.doc().objects, [] as [sc_core::Object; 0]);
@@ -915,10 +980,10 @@ mod tests {
     #[test]
     fn select_move_and_delete() {
         let mut e = editor();
-        e.set_tool(Tool::Shape, &measure);
+        e.set_tool(Tool::Shape);
         drag(&mut e, Point::new(10.0, 10.0), Point::new(60.0, 60.0));
-        e.set_tool(Tool::Select, &measure);
-        e.pointer_down(Point::new(500.0, 500.0), 1.0, &measure);
+        e.set_tool(Tool::Select);
+        e.pointer_down(Point::new(500.0, 500.0), 1.0);
         e.pointer_up();
         assert!(e.selected().is_none());
         drag(&mut e, Point::new(30.0, 30.0), Point::new(40.0, 50.0));
@@ -926,7 +991,7 @@ mod tests {
             e.doc().objects[0].bounds(),
             Rect::new(20.0, 30.0, 50.0, 50.0)
         );
-        e.undo(&measure);
+        e.undo();
         assert_eq!(
             e.doc().objects[0].bounds(),
             Rect::new(10.0, 10.0, 50.0, 50.0)
@@ -940,7 +1005,7 @@ mod tests {
     #[test]
     fn corner_handle_resizes() {
         let mut e = editor();
-        e.set_tool(Tool::Shape, &measure);
+        e.set_tool(Tool::Shape);
         drag(&mut e, Point::new(10.0, 10.0), Point::new(60.0, 60.0));
         // Still on the shape tool: the bottom-right handle of the new shape is grabbable.
         drag(&mut e, Point::new(60.0, 60.0), Point::new(110.0, 90.0));
@@ -954,7 +1019,7 @@ mod tests {
     #[test]
     fn bend_handle_curves_an_arrow_through_the_pointer() {
         let mut e = editor();
-        e.set_tool(Tool::Arrow, &measure);
+        e.set_tool(Tool::Arrow);
         drag(&mut e, Point::new(0.0, 0.0), Point::new(100.0, 0.0));
         drag(&mut e, Point::new(50.0, 0.0), Point::new(50.0, 40.0));
         let ObjectKind::Arrow {
@@ -982,12 +1047,12 @@ mod tests {
     #[test]
     fn text_is_added_on_commit_and_removed_when_emptied() {
         let mut e = editor();
-        e.set_tool(Tool::Text, &measure);
-        e.pointer_down(Point::new(20.0, 20.0), 1.0, &measure);
+        e.set_tool(Tool::Text);
+        e.pointer_down(Point::new(20.0, 20.0), 1.0);
         e.pointer_up();
         assert!(e.doc().objects.is_empty(), "nothing until committed");
         e.text_edit_mut().unwrap().text = "Hello\nworld".into();
-        e.set_tool(Tool::Select, &measure);
+        e.set_tool(Tool::Select);
         assert_eq!(e.doc().objects.len(), 1);
         let rect = e.doc().objects[0].bounds();
         assert!(
@@ -997,18 +1062,18 @@ mod tests {
         // Double-click to edit, clear it, commit: the object goes.
         e.double_click(Point::new(30.0, 30.0), 1.0);
         e.text_edit_mut().unwrap().text.clear();
-        e.escape(&measure);
+        e.escape();
         assert_eq!(e.doc().objects, [] as [sc_core::Object; 0]);
-        e.undo(&measure);
+        e.undo();
         assert_eq!(e.doc().objects.len(), 1);
     }
 
     #[test]
     fn empty_new_text_adds_nothing() {
         let mut e = editor();
-        e.set_tool(Tool::Text, &measure);
-        e.pointer_down(Point::new(20.0, 20.0), 1.0, &measure);
-        e.escape(&measure);
+        e.set_tool(Tool::Text);
+        e.pointer_down(Point::new(20.0, 20.0), 1.0);
+        e.escape();
         assert_eq!(e.doc().objects, [] as [sc_core::Object; 0]);
         assert!(!e.can_undo());
     }
@@ -1016,23 +1081,23 @@ mod tests {
     #[test]
     fn crop_is_drawn_then_applied_and_undoable() {
         let mut e = editor();
-        e.set_tool(Tool::Crop, &measure);
+        e.set_tool(Tool::Crop);
         drag(&mut e, Point::new(-50.0, 10.0), Point::new(200.0, 110.0));
         assert_eq!(e.crop_draft(), Some(Rect::new(0.0, 10.0, 200.0, 100.0)));
         assert_eq!(e.doc().crop, None, "not applied yet");
         e.apply_crop();
         assert_eq!(e.doc().crop, Some(Rect::new(0.0, 10.0, 200.0, 100.0)));
         assert_eq!(e.shown_rect(), Rect::new(0.0, 0.0, 800.0, 600.0));
-        e.set_tool(Tool::Select, &measure);
+        e.set_tool(Tool::Select);
         assert_eq!(e.shown_rect(), Rect::new(0.0, 10.0, 200.0, 100.0));
-        e.undo(&measure);
+        e.undo();
         assert_eq!(e.doc().crop, None);
     }
 
     #[test]
     fn style_edits_restyle_the_selection_and_stick_for_the_tool() {
         let mut e = editor();
-        e.set_tool(Tool::Arrow, &measure);
+        e.set_tool(Tool::Arrow);
         drag(&mut e, Point::new(0.0, 0.0), Point::new(50.0, 50.0));
         let mut s = e.current_style().unwrap();
         for w in [5.0, 6.0, 7.0] {
@@ -1042,7 +1107,7 @@ mod tests {
         e.seal();
         assert_eq!(e.doc().objects[0].style.stroke_width, 7.0);
         assert_eq!(e.styles.arrow.stroke_width, 7.0);
-        e.undo(&measure);
+        e.undo();
         assert_eq!(
             e.doc().objects[0].style.stroke_width,
             4.0,
@@ -1059,12 +1124,12 @@ mod tests {
     #[test]
     fn hidden_objects_toggle_and_are_not_hit() {
         let mut e = editor();
-        e.set_tool(Tool::Shape, &measure);
+        e.set_tool(Tool::Shape);
         drag(&mut e, Point::new(10.0, 10.0), Point::new(60.0, 60.0));
         let id = e.doc().objects[0].id;
         e.toggle_hidden(id);
-        e.set_tool(Tool::Select, &measure);
-        e.pointer_down(Point::new(30.0, 30.0), 1.0, &measure);
+        e.set_tool(Tool::Select);
+        e.pointer_down(Point::new(30.0, 30.0), 1.0);
         e.pointer_up();
         assert!(e.selected().is_none());
     }
@@ -1073,11 +1138,117 @@ mod tests {
     fn revision_changes_with_every_edit() {
         let mut e = editor();
         let r0 = e.revision();
-        e.set_tool(Tool::Arrow, &measure);
+        e.set_tool(Tool::Arrow);
         drag(&mut e, Point::new(0.0, 0.0), Point::new(50.0, 50.0));
         let r1 = e.revision();
         assert!(r1 > r0);
-        e.undo(&measure);
+        e.undo();
         assert!(e.revision() > r1);
+    }
+
+    fn add_text(e: &mut EditorState, text: &str) -> ObjectId {
+        e.set_tool(Tool::Text);
+        e.pointer_down(Point::new(20.0, 20.0), 1.0);
+        e.pointer_up();
+        e.text_edit_mut().unwrap().text = text.into();
+        e.set_tool(Tool::Select);
+        e.doc().objects.last().unwrap().id
+    }
+
+    #[test]
+    fn larger_font_grows_the_text_box_in_one_step() {
+        let mut e = editor();
+        let id = add_text(&mut e, "one\ntwo");
+        let before = e.doc().object(id).unwrap().bounds();
+        e.select(Some(id));
+        let mut s = e.current_style().unwrap();
+        s.font_size = 48.0;
+        e.set_style(s, false);
+        let after = e.doc().object(id).unwrap().bounds();
+        assert!((after.height - 48.0 * 1.2 * 2.0).abs() < 0.01);
+        assert!(after.height > before.height);
+        e.undo();
+        assert_eq!(e.doc().object(id).unwrap().bounds(), before);
+    }
+
+    #[test]
+    fn resizing_a_text_box_refits_its_height() {
+        let mut e = editor();
+        let id = add_text(&mut e, "a\nb\nc");
+        e.select(Some(id));
+        let b = e.doc().object(id).unwrap().bounds();
+        // Drag the bottom edge up: the height snaps back to what the text needs.
+        drag(
+            &mut e,
+            Point::new(b.x + b.width / 2.0, b.bottom()),
+            Point::new(b.x + b.width / 2.0, b.y + 5.0),
+        );
+        assert!((e.doc().object(id).unwrap().bounds().height - b.height).abs() < 0.01);
+    }
+
+    #[test]
+    fn undo_during_a_drag_ends_the_gesture() {
+        let mut e = editor();
+        e.set_tool(Tool::Arrow);
+        e.pointer_down(Point::new(0.0, 0.0), 1.0);
+        e.pointer_drag(Point::new(40.0, 40.0), 1.0);
+        assert_eq!(e.doc().objects.len(), 1);
+        e.undo();
+        assert_eq!(e.doc().objects, []);
+        // The rest of the drag does nothing and nothing panics.
+        e.pointer_drag(Point::new(80.0, 80.0), 1.0);
+        e.pointer_up();
+        assert_eq!(e.doc().objects, []);
+        e.redo();
+        assert_eq!(e.doc().objects.len(), 1);
+    }
+
+    #[test]
+    fn crop_snaps_has_a_minimum_and_survives_a_stray_click() {
+        let mut e = editor();
+        e.set_tool(Tool::Crop);
+        drag(&mut e, Point::new(10.4, 10.6), Point::new(100.7, 50.2));
+        assert_eq!(e.crop_draft(), Some(Rect::new(10.0, 11.0, 91.0, 39.0)));
+        e.apply_crop();
+        // A click without a drag keeps the draft, and Enter does not drop the crop.
+        e.pointer_down(Point::new(300.0, 300.0), 1.0);
+        e.pointer_up();
+        e.apply_crop();
+        assert_eq!(e.doc().crop, Some(Rect::new(10.0, 11.0, 91.0, 39.0)));
+        // Too small: the previous draft stays.
+        drag(&mut e, Point::new(200.0, 200.0), Point::new(203.0, 260.0));
+        assert_eq!(e.crop_draft(), Some(Rect::new(10.0, 11.0, 91.0, 39.0)));
+    }
+
+    #[test]
+    fn held_arrow_key_nudges_merge_into_one_step() {
+        let mut e = editor();
+        e.set_tool(Tool::Shape);
+        drag(&mut e, Point::new(10.0, 10.0), Point::new(60.0, 60.0));
+        for _ in 0..5 {
+            e.nudge(1.0, 0.0);
+        }
+        e.seal();
+        assert_eq!(e.doc().objects[0].bounds().x, 15.0);
+        e.undo();
+        assert_eq!(e.doc().objects[0].bounds().x, 10.0);
+    }
+
+    #[test]
+    fn edited_clears_after_a_save_and_returns_with_new_edits() {
+        let mut e = editor();
+        assert!(!e.is_edited());
+        e.set_tool(Tool::Shape);
+        drag(&mut e, Point::new(10.0, 10.0), Point::new(60.0, 60.0));
+        assert!(e.is_edited());
+        e.mark_saved(e.doc().clone());
+        assert!(!e.is_edited());
+        e.nudge(1.0, 0.0);
+        assert!(e.is_edited());
+        e.undo();
+        assert!(
+            !e.is_edited(),
+            "undoing back to the saved state is not an edit"
+        );
     }
 }

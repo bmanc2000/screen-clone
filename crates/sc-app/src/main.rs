@@ -144,13 +144,17 @@ struct App {
     last_region: Option<PxRect>,
     /// The single worker that copies and saves images, and its one-line results.
     saver: Sender<output::Job>,
-    saved_rx: Receiver<String>,
+    saved_rx: Receiver<output::Done>,
     status: Option<String>,
     editor: Editor,
     /// Set by Quit in the tray; until then closing the window only hides it.
     quitting: bool,
     /// The editor was hidden for a capture started from it; show it again if that is cancelled.
     restore_editor: bool,
+    /// Whether the editor window could be excluded from screen captures; `None` until tried.
+    capture_exclusion: Option<bool>,
+    /// The theme preference last written to the settings file.
+    saved_theme: egui::ThemePreference,
     /// A Save as dialog is open (on its own thread).
     dialog_open: Arc<AtomicBool>,
 }
@@ -210,6 +214,8 @@ impl App {
             .context("creating the tray icon")?;
 
         theme::install(ctx);
+        let saved_theme = theme::load_preference().unwrap_or(egui::ThemePreference::System);
+        ctx.set_theme(saved_theme);
         let fonts = FontBook::system();
         {
             // Read the default annotation font now, off the UI thread.
@@ -246,6 +252,8 @@ impl App {
             editor: Editor::new(fonts),
             quitting: false,
             restore_editor: false,
+            capture_exclusion: None,
+            saved_theme,
             dialog_open: Arc::default(),
         })
     }
@@ -338,6 +346,14 @@ impl App {
     }
 
     fn open_in_editor(&mut self, ctx: &egui::Context, img: RgbaImage, name: String) {
+        // Until the M3 library keeps documents, unsaved annotations would be lost when a new
+        // capture replaces them: export them first (as `<name>_edited.png`, like Ctrl+E).
+        if self.editor.is_edited()
+            && let Some(e) = self.editor.export()
+        {
+            tracing::info!(name = %e.name, "exporting unsaved edits before opening a new capture");
+            self.send(output::Job::QuickExport(e));
+        }
         self.editor.open(ctx, img, name);
         show_window(ctx);
     }
@@ -360,8 +376,13 @@ impl App {
                 if self.overlay.is_some() || self.delayed_capture.is_some() {
                     return;
                 }
-                // Hide the editor first so it is not in the capture; the freeze happens once the
-                // window is gone.
+                if self.capture_exclusion == Some(true) {
+                    // Windows already leaves the editor out of screenshots.
+                    self.open_overlay();
+                    return;
+                }
+                // Fallback: hide the editor first so it is not in the capture; the freeze
+                // happens once the window is gone.
                 self.restore_editor = true;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
                 let at = Instant::now() + HIDE_BEFORE_CAPTURE;
@@ -479,8 +500,11 @@ impl eframe::App for App {
                 self.cancel_delayed_capture();
             }
         }
-        while let Ok(msg) = self.saved_rx.try_recv() {
-            self.set_status(&msg);
+        while let Ok(done) = self.saved_rx.try_recv() {
+            self.set_status(&done.message);
+            if let Some((name, doc)) = done.saved {
+                self.editor.mark_saved(&name, doc);
+            }
         }
         // Closing the window hides it to the tray; Quit in the tray menu really quits.
         if ctx.input(|i| i.viewport().close_requested()) && !self.quitting {
@@ -502,7 +526,17 @@ impl eframe::App for App {
         self.poll_overlay(ctx);
     }
 
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        if self.capture_exclusion.is_none() {
+            let ok = exclude_window_from_capture(frame);
+            tracing::info!(ok, "excluding the editor window from screen captures");
+            self.capture_exclusion = Some(ok);
+        }
+        let pref = ui.ctx().options(|o| o.theme_preference);
+        if pref != self.saved_theme {
+            self.saved_theme = pref;
+            theme::save_preference(pref);
+        }
         let mut cancel_delay = false;
         let Self {
             editor,
@@ -554,6 +588,15 @@ impl eframe::App for App {
 
 /// How long the editor is given to disappear before a capture started from it freezes the screen.
 const HIDE_BEFORE_CAPTURE: Duration = Duration::from_millis(250);
+
+/// Asks Windows to leave the editor window out of every screen capture.
+fn exclude_window_from_capture(frame: &eframe::Frame) -> bool {
+    use raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
+    match frame.window_handle().map(|h| h.as_raw()) {
+        Ok(RawWindowHandle::Win32(h)) => sc_capture::exclude_from_capture(h.hwnd.get()),
+        _ => false,
+    }
+}
 
 /// Shows, restores and focuses the main (editor) window.
 fn show_window(ctx: &egui::Context) {

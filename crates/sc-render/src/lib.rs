@@ -10,11 +10,12 @@ mod text;
 use std::io::Cursor;
 
 use image::{ImageEncoder as _, RgbaImage};
-use sc_core::{Document, ObjectId, Rect, Style};
-use tiny_skia::{IntSize, Pixmap, Transform};
+use sc_core::{Document, Rect, Style};
+use tiny_skia::{IntSize, Transform};
 
 pub use draw::{TEXT_PADDING, head_length};
 pub use text::{BUNDLED_FAMILY, FontBook};
+pub use tiny_skia::Pixmap;
 
 /// Why rendering or encoding failed.
 #[derive(Debug, thiserror::Error)]
@@ -60,31 +61,81 @@ impl PixelRect {
     }
 }
 
-/// A premultiplied RGBA pixmap of `area` with only the annotations drawn (transparent
-/// elsewhere), for the editor to lay over the base image. Objects whose id is `skip` are left
-/// out (the editor draws text being edited itself).
-pub fn render_annotations(
+/// A premultiplied copy of a straight-alpha image, the form [`render_region`] draws from.
+/// `None` for an empty image.
+pub fn premultiplied(img: &RgbaImage) -> Option<Pixmap> {
+    let mut data = Vec::with_capacity(img.as_raw().len());
+    for &[r, g, b, a] in img.as_raw().as_chunks::<4>().0 {
+        let c = tiny_skia::ColorU8::from_rgba(r, g, b, a).premultiply();
+        data.extend_from_slice(&[c.red(), c.green(), c.blue(), c.alpha()]);
+    }
+    Pixmap::from_vec(data, IntSize::from_wh(img.width(), img.height())?)
+}
+
+/// Renders the document area `area` at `scale` output pixels per document pixel: the base
+/// image, then, in z-order, every visible object that `include` accepts and that reaches into
+/// the area. The editor lays these opaque tiles over its base texture, so blend modes such as
+/// a highlight's multiply composite against the real pixels.
+pub fn render_region(
     doc: &Document,
+    base: &Pixmap,
     area: PixelRect,
+    scale: f32,
     fonts: &FontBook,
-    skip: Option<ObjectId>,
+    include: &dyn Fn(&sc_core::Object) -> bool,
 ) -> Option<Pixmap> {
-    let mut pm = Pixmap::new(area.width, area.height)?;
+    let scale = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
+    #[allow(
+        clippy::cast_precision_loss,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss
+    )]
+    let (w, h) = (
+        ((area.width as f32 * scale).ceil() as u32).max(1),
+        ((area.height as f32 * scale).ceil() as u32).max(1),
+    );
+    let mut pm = Pixmap::new(w, h)?;
     #[allow(clippy::cast_precision_loss)]
-    let ts = Transform::from_translate(-(area.x as f32), -(area.y as f32));
-    draw_objects(&mut pm, doc, ts, fonts, skip);
+    let ts = Transform::from_scale(scale, scale).pre_translate(-(area.x as f32), -(area.y as f32));
+    let quality = if scale < 1.0 {
+        tiny_skia::FilterQuality::Bilinear
+    } else {
+        tiny_skia::FilterQuality::Nearest
+    };
+    pm.draw_pixmap(
+        0,
+        0,
+        base.as_ref(),
+        &tiny_skia::PixmapPaint {
+            quality,
+            ..tiny_skia::PixmapPaint::default()
+        },
+        ts,
+        None,
+    );
+    #[allow(clippy::cast_precision_loss)]
+    let region = Rect::new(
+        area.x as f32,
+        area.y as f32,
+        area.width as f32,
+        area.height as f32,
+    );
+    let mut scratch = None;
+    for o in &doc.objects {
+        if include(o) && paint_bounds(o).intersect(&region).is_some() {
+            draw::object(&mut pm, &mut scratch, o, ts, fonts);
+        }
+    }
     Some(pm)
 }
 
-fn draw_objects(
-    pm: &mut Pixmap,
-    doc: &Document,
-    ts: Transform,
-    fonts: &FontBook,
-    skip: Option<ObjectId>,
-) {
+fn draw_objects(pm: &mut Pixmap, doc: &Document, ts: Transform, fonts: &FontBook) {
     let mut scratch: Option<Pixmap> = None;
-    for o in doc.objects.iter().filter(|o| Some(o.id) != skip) {
+    for o in &doc.objects {
         draw::object(pm, &mut scratch, o, ts, fonts);
     }
 }
@@ -122,26 +173,24 @@ pub fn flatten(
     }
     let area = PixelRect::covering(doc.visible_rect(), base.width(), base.height())
         .ok_or(RenderError::BadSize(base.width(), base.height()))?;
-    let (stride, x0, w) = (
-        base.width() as usize * 4,
-        area.x as usize * 4,
-        area.width as usize * 4,
-    );
-    let mut data = Vec::with_capacity(w * area.height as usize);
-    for y in area.y as usize..(area.y + area.height) as usize {
-        let row = &base.as_raw()[y * stride + x0..][..w];
-        for &[r, g, b, a] in row.as_chunks::<4>().0 {
-            let c = tiny_skia::ColorU8::from_rgba(r, g, b, a).premultiply();
-            data.extend_from_slice(&[c.red(), c.green(), c.blue(), c.alpha()]);
-        }
-    }
-    let size = IntSize::from_wh(area.width, area.height)
+    let full = premultiplied(base).ok_or(RenderError::BadSize(base.width(), base.height()))?;
+    let mut pm = Pixmap::new(area.width, area.height)
         .ok_or(RenderError::BadSize(area.width, area.height))?;
-    let mut pm =
-        Pixmap::from_vec(data, size).ok_or(RenderError::BadSize(area.width, area.height))?;
+    #[allow(clippy::cast_possible_wrap)] // canvas sizes are far below i32::MAX
+    pm.draw_pixmap(
+        -(area.x as i32),
+        -(area.y as i32),
+        full.as_ref(),
+        &tiny_skia::PixmapPaint {
+            blend_mode: tiny_skia::BlendMode::Source,
+            ..tiny_skia::PixmapPaint::default()
+        },
+        Transform::identity(),
+        None,
+    );
     #[allow(clippy::cast_precision_loss)]
     let ts = Transform::from_translate(-(area.x as f32), -(area.y as f32));
-    draw_objects(&mut pm, doc, ts, fonts, None);
+    draw_objects(&mut pm, doc, ts, fonts);
     Ok(to_straight(&pm))
 }
 
@@ -297,22 +346,61 @@ mod tests {
     }
 
     #[test]
-    fn hidden_and_skipped_objects_are_not_drawn() {
+    fn regions_draw_over_the_base_and_respect_include_and_hidden() {
+        let img = base(20, 20);
         let mut doc = Document::new(Size::new(20, 20));
         let mut o = Object::new(ObjectKind::Highlight {
             rect: Rect::new(0.0, 0.0, 20.0, 20.0),
         });
+        o.style.stroke = sc_core::Color::HIGHLIGHT_YELLOW;
         doc.objects.push(o.clone());
         let area = PixelRect::covering(doc.visible_rect(), 20, 20).unwrap();
         let fonts = FontBook::bundled();
-        let skipped = render_annotations(&doc, area, &fonts, Some(o.id)).unwrap();
-        assert!(skipped.pixels().iter().all(|p| p.alpha() == 0));
-        let drawn = render_annotations(&doc, area, &fonts, None).unwrap();
-        assert!(drawn.pixels().iter().all(|p| p.alpha() == 255));
-        o.hidden = true;
-        doc.objects[0] = o;
-        let hidden = render_annotations(&doc, area, &fonts, None).unwrap();
-        assert!(hidden.pixels().iter().all(|p| p.alpha() == 0));
+        let pm = premultiplied(&img).unwrap();
+        let excluded = render_region(&doc, &pm, area, 1.0, &fonts, &|x| x.id != o.id).unwrap();
+        assert_eq!(to_straight(&excluded), img, "only the base");
+        // A highlight multiplies onto the real pixels: never brighter than the base.
+        let drawn = to_straight(&render_region(&doc, &pm, area, 1.0, &fonts, &|_| true).unwrap());
+        let (b, d) = (img.get_pixel(15, 3).0, drawn.get_pixel(15, 3).0);
+        assert!(d[0] <= b[0] && d[2] < b[2] && d[3] == 255, "{b:?} -> {d:?}");
+        assert_eq!(
+            drawn,
+            flatten(&doc, &img, &fonts).unwrap(),
+            "matches the export"
+        );
+        doc.objects[0].hidden = true;
+        let hidden = render_region(&doc, &pm, area, 1.0, &fonts, &|_| true).unwrap();
+        assert_eq!(to_straight(&hidden), img);
+        // Half scale gives half the pixels.
+        let half = render_region(&doc, &pm, area, 0.5, &fonts, &|_| true).unwrap();
+        assert_eq!((half.width(), half.height()), (10, 10));
+    }
+
+    #[test]
+    fn export_stays_pixel_aligned_after_a_crop() {
+        let img = base(40, 30);
+        let mut doc = Document::new(Size::new(40, 30));
+        doc.crop = Some(Rect::new(10.0, 5.0, 20.0, 20.0));
+        let mut o = Object::new(ObjectKind::Shape {
+            rect: Rect::new(12.0, 7.0, 4.0, 3.0),
+            shape: sc_core::ShapeKind::Rectangle,
+        });
+        o.style.stroke_width = 0.0;
+        o.style.outline = None;
+        o.style.fill = sc_core::Color::BLACK;
+        doc.objects.push(o);
+        let out = flatten(&doc, &img, &FontBook::bundled()).unwrap();
+        assert_eq!(out.dimensions(), (20, 20));
+        for (x, y) in [(2, 2), (5, 4)] {
+            assert_eq!(out.get_pixel(x, y).0, [0, 0, 0, 255], "inside at {x},{y}");
+        }
+        for (x, y) in [(1, 2), (6, 2), (2, 1), (2, 5)] {
+            assert_eq!(
+                out.get_pixel(x, y),
+                img.get_pixel(x + 10, y + 5),
+                "outside at {x},{y}"
+            );
+        }
     }
 
     #[test]

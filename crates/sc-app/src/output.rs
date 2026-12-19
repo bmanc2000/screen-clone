@@ -183,9 +183,19 @@ pub enum Job {
     QuickExport(Export),
 }
 
+/// What a finished job reports back.
+#[derive(Debug)]
+pub struct Done {
+    /// One line for the status toast.
+    pub message: String,
+    /// For a successful Save as or Export: the image name and the document as written, so the
+    /// editor can clear its "edited" mark.
+    pub saved: Option<(String, sc_core::Document)>,
+}
+
 /// Runs every save and clipboard copy on one worker thread, in order, so jobs never race for
-/// the clipboard or a file name. `on_done` receives a one-line summary per job.
-pub fn spawn_saver(fonts: FontBook, on_done: impl Fn(String) + Send + 'static) -> Sender<Job> {
+/// the clipboard or a file name. `on_done` receives the result of each job.
+pub fn spawn_saver(fonts: FontBook, on_done: impl Fn(Done) + Send + 'static) -> Sender<Job> {
     let (tx, rx) = channel::<Job>();
     std::thread::Builder::new()
         .name("capture-saver".into())
@@ -198,22 +208,29 @@ pub fn spawn_saver(fonts: FontBook, on_done: impl Fn(String) + Send + 'static) -
     tx
 }
 
-fn run(job: Job, fonts: &FontBook) -> String {
+fn run(job: Job, fonts: &FontBook) -> Done {
+    let message = |m: String| Done {
+        message: m,
+        saved: None,
+    };
     match job {
-        Job::Capture(job) => process(&job),
-        Job::Copy(export) => {
+        Job::Capture(job) => message(process(&job)),
+        Job::Copy(export) => message(
             match flatten(&export, fonts).and_then(|img| copy_to_clipboard(&img)) {
                 Ok(()) => "Copied to the clipboard".to_owned(),
                 Err(e) => failed("copying", &e),
-            }
-        }
+            },
+        ),
         Job::SaveAs { export, path } => {
             match flatten(&export, fonts).and_then(|img| save_as(&img, &path)) {
                 Ok(()) => {
                     tracing::info!(path = %path.display(), "image saved");
-                    format!("Saved {}", path.display())
+                    Done {
+                        message: format!("Saved {}", path.display()),
+                        saved: Some((export.name, export.doc)),
+                    }
                 }
-                Err(e) => failed("saving", &e),
+                Err(e) => message(failed("saving", &e)),
             }
         }
         Job::QuickExport(export) => {
@@ -223,9 +240,12 @@ fn run(job: Job, fonts: &FontBook) -> String {
             {
                 Ok(p) => {
                     tracing::info!(path = %p.display(), "image exported");
-                    format!("Exported {}", p.display())
+                    Done {
+                        message: format!("Exported {}", p.display()),
+                        saved: Some((export.name, export.doc)),
+                    }
                 }
-                Err(e) => failed("exporting", &e),
+                Err(e) => message(failed("exporting", &e)),
             }
         }
     }
@@ -466,8 +486,16 @@ mod tests {
             name: "x".into(),
         };
         // The image does not match the document: rendering fails cleanly, nothing is written.
-        let msg = run(Job::QuickExport(export), &FontBook::bundled());
-        assert!(msg.starts_with("Failed exporting"), "{msg}");
+        let done = run(Job::QuickExport(export), &FontBook::bundled());
+        assert!(
+            done.message.starts_with("Failed exporting"),
+            "{}",
+            done.message
+        );
+        assert!(
+            done.saved.is_none(),
+            "a failed export does not count as saved"
+        );
     }
 
     #[test]

@@ -113,6 +113,13 @@ pub fn bring_to_front(window_title: &str) -> bool {
     ffi::bring_to_front(window_title)
 }
 
+/// Asks Windows to leave the top-level window `hwnd` (one of this process's) out of every
+/// screen capture, ours included, so the editor never appears in its own screenshots.
+/// Returns false when the call fails (Windows before 10 2004, or a bad handle).
+pub fn exclude_from_capture(hwnd: isize) -> bool {
+    ffi::exclude_from_capture(hwnd)
+}
+
 #[allow(unsafe_code)]
 mod ffi {
     use std::ptr;
@@ -127,8 +134,17 @@ mod ffi {
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         BringWindowToTop, FindWindowW, GetCursorPos, GetForegroundWindow, GetWindowThreadProcessId,
-        SetForegroundWindow,
+        SetForegroundWindow, SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE,
     };
+
+    pub fn exclude_from_capture(hwnd: isize) -> bool {
+        if hwnd == 0 {
+            return false;
+        }
+        // SAFETY: SetWindowDisplayAffinity only reads the handle; an invalid one makes it fail
+        // with FALSE rather than misbehave.
+        unsafe { SetWindowDisplayAffinity(hwnd as _, WDA_EXCLUDEFROMCAPTURE) != 0 }
+    }
 
     use crate::geometry::PxPoint;
 

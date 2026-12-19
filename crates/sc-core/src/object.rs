@@ -211,7 +211,8 @@ impl Object {
         (self.style.font_size * 1.5).max(26.0)
     }
 
-    /// True when every coordinate is finite and every rectangle has a non-negative size.
+    /// True when every coordinate is finite, every rectangle has a non-negative size, the stroke
+    /// width is non-negative, the font size positive and the opacity within 0–1.
     pub fn is_valid(&self) -> bool {
         let pts_ok = |ps: &[Point]| ps.iter().all(|p| p.is_finite());
         let geometry = match &self.kind {
@@ -237,8 +238,10 @@ impl Object {
         geometry
             && self.rotation.is_finite()
             && self.style.stroke_width.is_finite()
+            && self.style.stroke_width >= 0.0
             && self.style.font_size.is_finite()
-            && self.style.opacity.is_finite()
+            && self.style.font_size > 0.0
+            && (0.0..=1.0).contains(&self.style.opacity)
     }
 
     /// A copy moved by `(dx, dy)`.
@@ -331,6 +334,24 @@ mod tests {
         assert_eq!(v["rect"]["width"], 3.0);
         let back: Object = serde_json::from_value(v).unwrap();
         assert_eq!(back, o);
+    }
+
+    #[test]
+    fn out_of_range_style_values_are_invalid() {
+        let ok = Object::new(ObjectKind::Highlight {
+            rect: Rect::new(0.0, 0.0, 1.0, 1.0),
+        });
+        assert!(ok.is_valid());
+        for f in [
+            |o: &mut Object| o.style.stroke_width = -1.0,
+            |o: &mut Object| o.style.opacity = 1.5,
+            |o: &mut Object| o.style.opacity = -0.1,
+            |o: &mut Object| o.style.font_size = 0.0,
+        ] {
+            let mut o = ok.clone();
+            f(&mut o);
+            assert!(!o.is_valid());
+        }
     }
 
     #[test]
