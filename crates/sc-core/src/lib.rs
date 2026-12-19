@@ -14,8 +14,12 @@ pub use geometry::{Point, Rect, Size};
 pub use object::{Object, ObjectId, ObjectKind, ShapeKind, StepSequence};
 pub use style::{Color, LineCap, ParseColorError, Style};
 
-/// Where and when a capture was taken.
-#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+/// Major version of the `document.json` layout. Readers reject a higher major version.
+pub const DOCUMENT_FORMAT_VERSION: u32 = 1;
+
+/// Where and when a capture was taken. Stored in the archive's `metadata.json`, apart from
+/// `document.json`, so `Document`'s JSON does not include it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Metadata {
     /// RFC 3339 timestamp in UTC.
@@ -24,14 +28,43 @@ pub struct Metadata {
     pub window_title: String,
     pub url: Option<String>,
     pub monitor: String,
-    /// Windows display scale, 1.0 = 100 %.
+    /// Windows display scale, 1.0 = 100 %. Never zero.
     pub scale_factor: f32,
+}
+
+impl Default for Metadata {
+    fn default() -> Self {
+        Self {
+            captured_at: String::new(),
+            app_name: String::new(),
+            window_title: String::new(),
+            url: None,
+            monitor: String::new(),
+            scale_factor: 1.0,
+        }
+    }
+}
+
+/// Why a document cannot be saved or was rejected on load.
+#[derive(Debug, Clone, PartialEq, thiserror::Error)]
+pub enum ValidationError {
+    #[error("document format version {found} is newer than this app supports ({supported})")]
+    UnsupportedVersion { found: u32, supported: u32 },
+    #[error("object {0:?} has a non-finite or negative coordinate")]
+    BadGeometry(ObjectId),
+    #[error("the crop rectangle has a non-finite or negative value")]
+    BadCrop,
+    #[error("scale factor must be a positive finite number, got {0}")]
+    BadScale(f32),
 }
 
 /// One capture and its annotations.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Document {
+    /// See [`DOCUMENT_FORMAT_VERSION`].
+    #[serde(default = "default_version")]
+    pub format_version: u32,
     /// Size of `base.png` in pixels.
     pub canvas: Size,
     /// Non-destructive crop in base-image pixels; `None` shows the whole image.
@@ -40,16 +73,137 @@ pub struct Document {
     /// Objects in z-order, back to front.
     #[serde(default)]
     pub objects: Vec<Object>,
-    #[serde(default)]
+    /// Objects of a type this build does not know, from a newer app of the same major version.
+    /// Kept as JSON and written back on save, after the known objects, so nothing is lost.
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        rename = "unknownObjects"
+    )]
+    pub unknown_objects: Vec<serde_json::Value>,
+    /// Lives in `metadata.json`; see [`Metadata`].
+    #[serde(skip)]
     pub metadata: Metadata,
+}
+
+fn default_version() -> u32 {
+    DOCUMENT_FORMAT_VERSION
+}
+
+/// The JSON shape of [`Document`]: unknown object types are split off instead of failing.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawDocument {
+    #[serde(default = "default_version")]
+    format_version: u32,
+    canvas: Size,
+    #[serde(default)]
+    crop: Option<Rect>,
+    #[serde(default)]
+    objects: Vec<serde_json::Value>,
+    #[serde(default)]
+    unknown_objects: Vec<serde_json::Value>,
+}
+
+impl Document {
+    /// Reads `document.json`, keeping objects of unknown types instead of failing on them.
+    ///
+    /// # Errors
+    /// Fails on malformed JSON, a newer major format version, or invalid geometry.
+    pub fn from_json(json: &str) -> Result<Self, DocumentError> {
+        let raw: RawDocument = serde_json::from_str(json)?;
+        let mut objects = Vec::with_capacity(raw.objects.len());
+        let mut unknown_objects = raw.unknown_objects;
+        for value in raw.objects {
+            match serde_json::from_value::<Object>(value.clone()) {
+                Ok(o) => objects.push(o),
+                Err(e) if is_known_type(&value) => return Err(e.into()),
+                Err(_) => unknown_objects.push(value),
+            }
+        }
+        let doc = Self {
+            format_version: raw.format_version,
+            canvas: raw.canvas,
+            crop: raw.crop,
+            objects,
+            unknown_objects,
+            metadata: Metadata::default(),
+        };
+        doc.validate()?;
+        Ok(doc)
+    }
+
+    /// Writes `document.json`.
+    ///
+    /// # Errors
+    /// Fails when the document is invalid; see [`Document::validate`].
+    pub fn to_json(&self) -> Result<String, DocumentError> {
+        self.validate()?;
+        let mut value = serde_json::to_value(self)?;
+        // Unknown objects go back into `objects` so a newer app sees them where it expects.
+        if let (Some(objects), Some(unknown)) = (
+            value.get("objects").cloned(),
+            value
+                .as_object_mut()
+                .and_then(|m| m.remove("unknownObjects")),
+        ) && let (serde_json::Value::Array(mut all), serde_json::Value::Array(extra)) =
+            (objects, unknown)
+        {
+            all.extend(extra);
+            value["objects"] = serde_json::Value::Array(all);
+        }
+        Ok(serde_json::to_string_pretty(&value)?)
+    }
+
+    /// Checks everything a file must satisfy: supported version, finite non-negative geometry.
+    ///
+    /// # Errors
+    /// Returns the first problem found.
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        if self.format_version > DOCUMENT_FORMAT_VERSION {
+            return Err(ValidationError::UnsupportedVersion {
+                found: self.format_version,
+                supported: DOCUMENT_FORMAT_VERSION,
+            });
+        }
+        if self.crop.is_some_and(|c| !c.is_valid()) {
+            return Err(ValidationError::BadCrop);
+        }
+        if let Some(o) = self.objects.iter().find(|o| !o.is_valid()) {
+            return Err(ValidationError::BadGeometry(o.id));
+        }
+        let s = self.metadata.scale_factor;
+        if !(s.is_finite() && s > 0.0) {
+            return Err(ValidationError::BadScale(s));
+        }
+        Ok(())
+    }
+}
+
+fn is_known_type(value: &serde_json::Value) -> bool {
+    value
+        .get("type")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(ObjectKind::is_known_type)
+}
+
+/// Errors from reading or writing `document.json`.
+#[derive(Debug, thiserror::Error)]
+pub enum DocumentError {
+    #[error("invalid document JSON: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error(transparent)]
+    Invalid(#[from] ValidationError),
 }
 
 impl Document {
     pub fn new(canvas: Size) -> Self {
         Self {
+            format_version: DOCUMENT_FORMAT_VERSION,
             canvas,
             crop: None,
             objects: Vec::new(),
+            unknown_objects: Vec::new(),
             metadata: Metadata::default(),
         }
     }
@@ -149,10 +303,82 @@ mod tests {
     }
 
     #[test]
+    fn metadata_defaults_to_unit_scale() {
+        assert!((Metadata::default().scale_factor - 1.0).abs() < f32::EPSILON);
+        let m: Metadata = serde_json::from_str("{}").unwrap();
+        assert!((m.scale_factor - 1.0).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn metadata_is_not_in_document_json() {
+        let mut d = doc();
+        d.metadata.app_name = "Edge".into();
+        assert!(!d.to_json().unwrap().contains("Edge"));
+    }
+
+    #[test]
+    fn unknown_object_types_survive_a_round_trip() {
+        let json = r#"{"formatVersion":1,"canvas":{"width":10,"height":10},"objects":[
+            {"id":"6f1c0a52-9a0e-4d34-9a51-2f6a8f0f2a11","type":"hologram","glow":3},
+            {"id":"6f1c0a52-9a0e-4d34-9a51-2f6a8f0f2a12","type":"highlight","rect":{"x":0,"y":0,"width":5,"height":5}}]}"#;
+        let d = Document::from_json(json).unwrap();
+        assert_eq!(d.objects.len(), 1);
+        assert_eq!(d.unknown_objects.len(), 1);
+        let out = d.to_json().unwrap();
+        assert!(out.contains("hologram") && !out.contains("unknownObjects"));
+        assert_eq!(Document::from_json(&out).unwrap(), d);
+    }
+
+    #[test]
+    fn malformed_known_object_is_an_error() {
+        let json = r#"{"canvas":{"width":10,"height":10},"objects":[{"id":"6f1c0a52-9a0e-4d34-9a51-2f6a8f0f2a11","type":"highlight"}]}"#;
+        assert!(matches!(
+            Document::from_json(json),
+            Err(DocumentError::Json(_))
+        ));
+    }
+
+    #[test]
+    fn newer_major_version_is_rejected() {
+        let json = r#"{"formatVersion":2,"canvas":{"width":10,"height":10}}"#;
+        assert!(matches!(
+            Document::from_json(json),
+            Err(DocumentError::Invalid(
+                ValidationError::UnsupportedVersion { found: 2, .. }
+            ))
+        ));
+    }
+
+    #[test]
+    fn non_finite_geometry_cannot_be_saved() {
+        let mut d = doc();
+        d.objects.push(Object::new(ObjectKind::Arrow {
+            start: Point::new(f32::NAN, 0.0),
+            end: Point::new(1.0, 1.0),
+            control: None,
+        }));
+        assert!(matches!(
+            d.to_json(),
+            Err(DocumentError::Invalid(ValidationError::BadGeometry(_)))
+        ));
+        let mut d = doc();
+        d.crop = Some(Rect {
+            x: 0.0,
+            y: 0.0,
+            width: -1.0,
+            height: 1.0,
+        });
+        assert!(matches!(
+            d.to_json(),
+            Err(DocumentError::Invalid(ValidationError::BadCrop))
+        ));
+    }
+
+    #[test]
     fn document_round_trips_through_json() {
         let d = doc();
-        let json = serde_json::to_string(&d).unwrap();
-        let back: Document = serde_json::from_str(&json).unwrap();
+        let json = d.to_json().unwrap();
+        let back = Document::from_json(&json).unwrap();
         assert_eq!(back, d);
     }
 }

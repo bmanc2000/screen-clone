@@ -14,6 +14,10 @@ impl Point {
         Self { x, y }
     }
 
+    pub fn is_finite(self) -> bool {
+        self.x.is_finite() && self.y.is_finite()
+    }
+
     /// Returns this point moved by `dx`, `dy`.
     #[must_use]
     pub fn offset(self, dx: f32, dy: f32) -> Self {
@@ -39,7 +43,8 @@ impl Size {
     }
 }
 
-/// An axis-aligned rectangle, always stored with non-negative width and height.
+/// An axis-aligned rectangle. Constructors normalise to non-negative width and height;
+/// values read from a file are checked with [`Rect::is_valid`] (see `Document::validate`).
 #[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
 pub struct Rect {
     pub x: f32,
@@ -64,6 +69,15 @@ impl Rect {
             width: x1 - x0,
             height: y1 - y0,
         }
+    }
+
+    /// True when every field is finite and the size is non-negative.
+    pub fn is_valid(&self) -> bool {
+        [self.x, self.y, self.width, self.height]
+            .iter()
+            .all(|v| v.is_finite())
+            && self.width >= 0.0
+            && self.height >= 0.0
     }
 
     pub fn right(&self) -> f32 {
@@ -147,7 +161,36 @@ mod tests {
         assert!(!Size::new(1, 1).is_empty());
     }
 
+    #[test]
+    fn validity_rejects_nan_inf_and_negative_size() {
+        assert!(Rect::new(0.0, 0.0, 1.0, 1.0).is_valid());
+        assert!(!Rect::new(f32::NAN, 0.0, 1.0, 1.0).is_valid());
+        assert!(!Rect::new(0.0, f32::INFINITY, 1.0, 1.0).is_valid());
+        assert!(
+            !Rect {
+                x: 0.0,
+                y: 0.0,
+                width: -1.0,
+                height: 1.0
+            }
+            .is_valid()
+        );
+    }
+
     proptest! {
+        #[test]
+        fn constructed_rects_from_finite_points_are_valid(ax in -1e6f32..1e6, ay in -1e6f32..1e6, bx in -1e6f32..1e6, by in -1e6f32..1e6) {
+            prop_assert!(Rect::from_points(Point::new(ax, ay), Point::new(bx, by)).is_valid());
+        }
+
+        #[test]
+        fn any_non_finite_input_is_invalid(v in prop_oneof![Just(f32::NAN), Just(f32::INFINITY), Just(f32::NEG_INFINITY)], which in 0usize..4) {
+            let mut f = [0.0f32, 0.0, 1.0, 1.0];
+            f[which] = v;
+            let r = Rect { x: f[0], y: f[1], width: f[2], height: f[3] };
+            prop_assert!(!r.is_valid());
+        }
+
         #[test]
         fn rect_sizes_are_never_negative(ax in -1e4f32..1e4, ay in -1e4f32..1e4, bx in -1e4f32..1e4, by in -1e4f32..1e4) {
             let r = Rect::from_points(Point::new(ax, ay), Point::new(bx, by));

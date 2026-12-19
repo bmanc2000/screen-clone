@@ -4,14 +4,15 @@ on:
   push:
     branches: [main]
     paths-ignore: ["docs/**", "research/**", "**/*.md", "LICENSE"]
+  # No paths-ignore for PRs: if these checks become required, a docs-only PR must still report.
   pull_request:
-    paths-ignore: ["docs/**", "research/**", "**/*.md", "LICENSE"]
   workflow_dispatch:
 
-# A newer push to the same branch or PR cancels the run in progress.
+# A newer push to a PR cancels its run in progress. Runs on main are never cancelled, because
+# only main saves the build cache.
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -40,7 +41,8 @@ jobs:
         with:
           command: check advisories bans licenses sources
 
-  # Clippy and tests share one job and one cache: the clippy build is reused by the tests.
+  # Clippy and tests share one job and one cache. Clippy only type-checks, so the tests still
+  # compile with codegen; both outputs are cached together in target/.
   build-test:
     needs: fmt
     runs-on: windows-latest

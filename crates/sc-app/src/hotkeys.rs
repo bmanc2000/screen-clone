@@ -74,9 +74,10 @@ mod tests {
 
     #[test]
     fn capture_is_ctrl_shift_alt_s() {
-        assert_eq!(
-            Action::Capture.default_hotkey().to_string().to_lowercase(),
-            "shift+control+alt+keys"
+        let expected = HotKey::new(
+            Some(Modifiers::CONTROL | Modifiers::SHIFT | Modifiers::ALT),
+            Code::KeyS,
         );
+        assert_eq!(Action::Capture.default_hotkey(), expected);
     }
 }

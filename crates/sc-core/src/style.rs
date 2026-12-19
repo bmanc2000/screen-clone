@@ -43,7 +43,7 @@ impl FromStr for Color {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         let err = || ParseColorError(s.to_owned());
         let hex = s.strip_prefix('#').ok_or_else(err)?;
-        if !(hex.len() == 6 || hex.len() == 8) || !hex.is_ascii() {
+        if !(hex.len() == 6 || hex.len() == 8) || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(err());
         }
         let byte = |i: usize| u8::from_str_radix(&hex[i..i + 2], 16).map_err(|_| err());
@@ -138,7 +138,7 @@ mod tests {
 
     #[test]
     fn rejects_bad_hex() {
-        for bad in ["E5484D", "#E548", "#GG0000", "#E5484D0", "#ééé"] {
+        for bad in ["E5484D", "#E548", "#GG0000", "#E5484D0", "#ééé", "#+1+2+3"] {
             assert!(bad.parse::<Color>().is_err(), "{bad} should fail");
         }
     }

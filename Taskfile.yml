@@ -3,9 +3,10 @@ version: "3"
 
 vars:
   # Shared build cache for every worktree of this repo: <parent of repo>/.screen-clone-target.
-  # Override with SC_TARGET_DIR (CI sets it to `target` so rust-cache finds it).
+  # Override with SC_TARGET_DIR. CI calls cargo directly and uses the default ./target.
+  # Outside a git checkout (a source archive) this falls back to ./.git, i.e. ../.screen-clone-target.
   GIT_COMMON:
-    sh: git rev-parse --path-format=absolute --git-common-dir
+    sh: git rev-parse --path-format=absolute --git-common-dir 2>/dev/null || echo "$PWD/.git"
   TARGET_DIR: '{{.SC_TARGET_DIR | default (printf "%s/../../.screen-clone-target" .GIT_COMMON)}}'
 
 env:

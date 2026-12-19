@@ -10,8 +10,8 @@ coordinator updates [ARCHITECTURE.md](ARCHITECTURE.md) and the status table belo
 
 | Milestone | State | Done when |
 | --- | --- | --- |
-| M0 Skeleton | In progress | `task test` and `task lint` pass locally and in CI |
-| M1 Capture | Not started | A hotkey capture lands on the clipboard and in the library in under 1 s |
+| M0 Skeleton | Done | `task test` and `task lint` pass locally and in CI |
+| M1 Capture | In progress | A hotkey capture lands on the clipboard and in the library in under 1 s |
 | M2 Editor core | Not started | A capture can be annotated and exported |
 | M3 `.scln` and library | Not started | Reopening a capture restores every annotation as editable |
 | M4 Full toolset | Not started | Every tool works in both themes |
@@ -19,18 +19,36 @@ coordinator updates [ARCHITECTURE.md](ARCHITECTURE.md) and the status table belo
 
 ## M0 Skeleton
 
-- [ ] Repo `bmanc2000/screen-clone`, public, no collaborators, MIT licence
-- [ ] Cargo workspace with `sc-core`, `sc-render`, `sc-format`, `sc-library`, `sc-capture`, `sc-app`
-- [ ] Latest dependency versions pinned in `[workspace.dependencies]`; `Cargo.lock` committed
-- [ ] Workspace lints (`unsafe_code` denied outside `sc-capture`, clippy pedantic warnings)
-- [ ] `Taskfile.yml`: setup, build, run, test, lint, fmt, deny, coverage, clean, ci
-- [ ] Shared `CARGO_TARGET_DIR` across worktrees via the Taskfile
-- [ ] `sc-core`: geometry types, `Document`, `Object` enum, `Style`, `Metadata` with serde and tests
-- [ ] `sc-app`: tray icon and global hotkey that logs a message
-- [ ] CI: Windows job with cached toolchain and build, fmt and clippy before tests, cargo-deny
-- [ ] Independent code review; findings addressed
+- [x] Repo `bmanc2000/screen-clone`, public, no collaborators, MIT licence
+- [x] Cargo workspace with `sc-core`, `sc-render`, `sc-format`, `sc-library`, `sc-capture`, `sc-app`
+- [x] Latest dependency versions pinned in `[workspace.dependencies]`; `Cargo.lock` committed
+- [x] Workspace lints (`unsafe_code` denied outside `sc-capture`, clippy pedantic warnings)
+- [x] `Taskfile.yml`: setup, build, run, test, lint, fmt, deny, coverage, clean, ci
+- [x] Shared `CARGO_TARGET_DIR` across worktrees via the Taskfile
+- [x] `sc-core`: geometry types, `Document`, `Object` enum, `Style`, `Metadata` with serde and tests
+- [x] `sc-app`: tray icon and global hotkey that logs a message
+- [x] CI: Windows job with cached toolchain and build, fmt and clippy before tests, cargo-deny
+- [x] Independent code review; findings addressed
 
 Notes:
+
+- 2026-12-19: Workspace, docs, Taskfile, cargo-deny and CI landed in `4ecba90`.
+  `research/snagit/` is gitignored because those screenshots show personal captures.
+- Review (separate agent) found 13 issues; all fixed in the follow-up commit:
+  - `unsafe_code` is `deny`, not `forbid`, so `sc-capture` can opt in for Win32 calls.
+  - `Metadata::default()` now has `scale_factor = 1.0` (was 0.0, a divide-by-zero risk).
+  - `Document::validate()` rejects NaN/inf/negative geometry before save and on load, so a bad
+    drag can never produce an unopenable file. Proptests cover NaN and infinity.
+  - `Document` has `formatVersion`; newer majors are rejected. Objects of unknown types load
+    into `unknown_objects` and are written back on save instead of failing the whole file.
+  - `Metadata` is no longer part of `document.json` (`#[serde(skip)]`); it goes to
+    `metadata.json` as the spec says.
+  - CI: runs on `main` are never cancelled (only `main` saves the cache); PRs have no
+    `paths-ignore` so docs-only PRs still report if checks become required.
+  - Dependencies build at `opt-level = 1` instead of 2 to keep cold CI builds cheaper.
+  - Hotkey and tray events use event handlers that wake egui, instead of 10 Hz polling.
+  - Colour parser rejects `+` signs; step badge bounds scale with font size; Taskfile works
+    outside a git checkout; hotkey test compares `HotKey` values, not display strings.
 
 ## M1 Capture
 

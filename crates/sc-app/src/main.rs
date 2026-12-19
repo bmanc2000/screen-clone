@@ -4,7 +4,7 @@
 
 mod hotkeys;
 
-use std::time::Duration;
+use std::sync::mpsc::{Receiver, channel};
 
 use anyhow::{Context as _, Result};
 use eframe::egui;
@@ -30,7 +30,7 @@ fn main() -> Result<()> {
     eframe::run_native(
         "Screen Clone",
         options,
-        Box::new(|_cc| Ok(Box::new(App::new()?))),
+        Box::new(|cc| Ok(Box::new(App::new(&cc.egui_ctx)?))),
     )
     .map_err(|e| anyhow::anyhow!("{e}"))
 }
@@ -40,6 +40,8 @@ struct App {
     _hotkeys: GlobalHotKeyManager,
     _tray: TrayIcon,
     quit_id: tray_icon::menu::MenuId,
+    hotkey_events: Receiver<GlobalHotKeyEvent>,
+    menu_events: Receiver<MenuEvent>,
     registered: Vec<(Action, Result<(), String>)>,
     last_event: Option<String>,
 }
@@ -53,7 +55,22 @@ impl std::fmt::Debug for App {
 }
 
 impl App {
-    fn new() -> Result<Self> {
+    fn new(ctx: &egui::Context) -> Result<Self> {
+        // Hotkey and tray events arrive on the OS message loop, outside egui's input. Forward them
+        // to channels and wake egui, so the app idles at zero CPU and still reacts when hidden.
+        let (hotkey_tx, hotkey_events) = channel();
+        let wake = ctx.clone();
+        GlobalHotKeyEvent::set_event_handler(Some(move |e| {
+            let _ = hotkey_tx.send(e);
+            wake.request_repaint();
+        }));
+        let (menu_tx, menu_events) = channel();
+        let wake = ctx.clone();
+        MenuEvent::set_event_handler(Some(std::sync::Arc::new(move |e| {
+            let _ = menu_tx.send(e);
+            wake.request_repaint();
+        })));
+
         let manager = GlobalHotKeyManager::new().context("creating the hotkey manager")?;
         let registered = Action::ALL
             .into_iter()
@@ -81,6 +98,8 @@ impl App {
             _hotkeys: manager,
             _tray: tray,
             quit_id: quit.id().clone(),
+            hotkey_events,
+            menu_events,
             registered,
             last_event: None,
         })
@@ -89,7 +108,7 @@ impl App {
 
 impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        while let Ok(event) = GlobalHotKeyEvent::receiver().try_recv() {
+        while let Ok(event) = self.hotkey_events.try_recv() {
             if event.state == HotKeyState::Pressed
                 && let Some(action) = Action::from_hotkey_id(event.id)
             {
@@ -97,13 +116,11 @@ impl eframe::App for App {
                 self.last_event = Some(format!("{} pressed", action.label()));
             }
         }
-        while let Ok(event) = MenuEvent::receiver().try_recv() {
+        while let Ok(event) = self.menu_events.try_recv() {
             if event.id == self.quit_id {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
         }
-        // Hotkey and tray events arrive outside egui's input, so poll for them.
-        ctx.request_repaint_after(Duration::from_millis(100));
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {

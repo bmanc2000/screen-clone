@@ -71,6 +71,9 @@ thumbnail.webp    320 px wide, for the library grid
 assets/<sha256>.png   cursor and any other bitmap object
 ```
 
+- `document.json` carries `formatVersion` (currently 1). Objects whose `type` this build does
+  not know are kept verbatim and written back on save. `Document::validate()` runs on every
+  save and load and rejects non-finite or negative geometry.
 - Coordinates are base-image pixels. Bitmaps are referenced by hash, never Base64 in JSON.
 - Blur, spotlight and magnify store parameters and re-render from `base.png`.
 - `formatVersion` major bumps are rejected with a clear error; unknown fields within a major are
@@ -129,3 +132,6 @@ assets/<sha256>.png   cursor and any other bitmap object
 | 2026-12-19 | `.scln` = ZIP of PNG + JSON | Mirrors `.snagx` but avoids its Base64-in-JSON bloat |
 | 2026-12-19 | Hotkey Ctrl+Shift+Alt+S | Rarely bound; Print Screen takeover comes in M5 |
 | 2026-12-19 | MIT licence, public repo | Requested public; MIT is the simplest permissive choice |
+| 2026-12-19 | `unsafe_code = "deny"` workspace-wide; only `sc-capture` opts in | Win32 capture needs FFI; everything else stays safe |
+| 2026-12-19 | Unknown object types are preserved, not rejected | Older builds can open files from newer builds of the same major version |
+| 2026-12-19 | Hotkey and tray events wake egui via handlers | Zero idle CPU; works while the window is hidden to the tray |
