@@ -1,0 +1,6 @@
+/target
+*.pdb
+.DS_Store
+/research/mocks/*.html
+# Snagit screenshots show personal captures; keep them local, never in the public repo
+/research/snagit/

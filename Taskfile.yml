@@ -1,0 +1,77 @@
+# Screen Clone tooling. Run `task --list` to see everything.
+version: "3"
+
+vars:
+  # Shared build cache for every worktree of this repo: <parent of repo>/.screen-clone-target.
+  # Override with SC_TARGET_DIR (CI sets it to `target` so rust-cache finds it).
+  GIT_COMMON:
+    sh: git rev-parse --path-format=absolute --git-common-dir
+  TARGET_DIR: '{{.SC_TARGET_DIR | default (printf "%s/../../.screen-clone-target" .GIT_COMMON)}}'
+
+env:
+  CARGO_TARGET_DIR: "{{.TARGET_DIR}}"
+  CARGO_TERM_COLOR: always
+
+tasks:
+  default:
+    cmds: [task --list]
+    silent: true
+
+  setup:
+    desc: Install the cargo tools the other tasks use
+    cmds:
+      - rustup component add rustfmt clippy llvm-tools-preview
+      - cargo binstall -y --locked cargo-nextest cargo-deny cargo-llvm-cov
+
+  build:
+    desc: Debug build of the whole workspace
+    cmds: [cargo build --workspace --all-targets]
+
+  run:
+    desc: Run the Screen Clone app (debug)
+    cmds: [cargo run -p sc-app]
+
+  fmt:
+    desc: Format all code
+    cmds: [cargo fmt --all]
+
+  lint:
+    desc: Formatting check and clippy with warnings as errors
+    cmds:
+      - cargo fmt --all --check
+      - cargo clippy --workspace --all-targets --locked -- -D warnings
+
+  test:
+    desc: Run every test with nextest (falls back to cargo test)
+    cmds:
+      - '{{if .NEXTEST}}cargo nextest run --workspace --locked --no-tests=pass{{else}}cargo test --workspace --locked{{end}}'
+    vars:
+      NEXTEST:
+        sh: cargo nextest --version >/dev/null 2>&1 && echo yes || true
+
+  deny:
+    desc: Check advisories, licences and duplicate dependencies
+    cmds: [cargo deny check]
+
+  update:
+    desc: Update dependencies within their version ranges and re-run the checks
+    cmds:
+      - cargo update
+      - task: lint
+      - task: test
+      - task: deny
+
+  coverage:
+    desc: HTML coverage report
+    cmds: [cargo llvm-cov nextest --workspace --html]
+
+  ci:
+    desc: Everything CI runs, in CI's order
+    cmds:
+      - task: lint
+      - task: test
+      - task: deny
+
+  clean:
+    desc: Remove the shared build cache
+    cmds: [cargo clean]

@@ -1,0 +1,44 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+license = "MIT"
+repository = "https://github.com/bmanc2000/screen-clone"
+
+[workspace.dependencies]
+# Internal crates
+sc-core = { path = "crates/sc-core" }
+
+# External crates: latest stable releases as of 2026-12-19
+anyhow = "1.0.105"
+eframe = { version = "0.38.1", default-features = false, features = ["wgpu", "default_fonts", "accesskit"] }
+global-hotkey = "0.11.0"
+proptest = "1.12.0"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+thiserror = "2.0.21"
+tracing = "0.1.45"
+tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
+tray-icon = "0.28.0"
+uuid = { version = "1.29.3", features = ["v4", "serde"] }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_debug_implementations = "warn"
+
+[workspace.lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"
+must_use_candidate = "allow"
+
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

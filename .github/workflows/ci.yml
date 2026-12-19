@@ -1,0 +1,63 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    paths-ignore: ["docs/**", "research/**", "**/*.md", "LICENSE"]
+  pull_request:
+    paths-ignore: ["docs/**", "research/**", "**/*.md", "LICENSE"]
+  workflow_dispatch:
+
+# A newer push to the same branch or PR cancels the run in progress.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0" # incremental artefacts bloat the cache and don't help clean CI builds
+  RUST_BACKTRACE: short
+
+jobs:
+  # Cheap checks first so a formatting slip fails in seconds.
+  fmt:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - run: cargo fmt --all --check
+
+  deny:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check advisories bans licenses sources
+
+  # Clippy and tests share one job and one cache: the clippy build is reused by the tests.
+  build-test:
+    needs: fmt
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      # Caches ~/.cargo registry/git and target/. The key includes Cargo.lock and the rustc
+      # version, so it is rebuilt only when dependencies or the toolchain change; source-only
+      # changes restore it and rebuild just the workspace crates.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: windows-stable
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo nextest run --workspace --locked --no-tests=pass
