@@ -188,9 +188,54 @@ pub enum Job {
 pub struct Done {
     /// One line for the status toast.
     pub message: String,
-    /// For a successful Save as or Export: the image name and the document as written, so the
-    /// editor can clear its "edited" mark.
-    pub saved: Option<(String, sc_core::Document)>,
+    /// For a successful Save as or Export: the editor generation of the document and the
+    /// document as written, so the editor can clear its "edited" mark.
+    pub saved: Option<(u64, sc_core::Document)>,
+    /// For a failed Export: the generation of the document that was not written.
+    pub failed_export: Option<u64>,
+}
+
+/// Automatic exports of documents that are no longer open. Each is kept in memory until it is
+/// written, so a failed write never silently loses the edits; failed ones can be retried.
+#[derive(Debug, Default)]
+pub struct PendingExports {
+    waiting: Vec<Export>,
+    failed: Vec<Export>,
+}
+
+impl PendingExports {
+    /// Remembers `export` until a [`Done`] reports on it.
+    pub fn track(&mut self, export: Export) {
+        self.waiting.push(export);
+    }
+
+    /// Updates from a finished job. Returns true when an export just failed.
+    pub fn finished(&mut self, done: &Done) -> bool {
+        if let Some((g, _)) = &done.saved {
+            self.waiting.retain(|e| e.generation != *g);
+            self.failed.retain(|e| e.generation != *g);
+        }
+        let Some(g) = done.failed_export else {
+            return false;
+        };
+        let (failed, rest): (Vec<_>, Vec<_>) =
+            self.waiting.drain(..).partition(|e| e.generation == g);
+        self.waiting = rest;
+        let any = !failed.is_empty();
+        self.failed.extend(failed);
+        any
+    }
+
+    pub fn failed_count(&self) -> usize {
+        self.failed.len()
+    }
+
+    /// The failed exports, to send again; they are tracked as waiting once more.
+    pub fn retry(&mut self) -> Vec<Export> {
+        let again = std::mem::take(&mut self.failed);
+        self.waiting.extend(again.iter().cloned());
+        again
+    }
 }
 
 /// Runs every save and clipboard copy on one worker thread, in order, so jobs never race for
@@ -212,6 +257,7 @@ fn run(job: Job, fonts: &FontBook) -> Done {
     let message = |m: String| Done {
         message: m,
         saved: None,
+        failed_export: None,
     };
     match job {
         Job::Capture(job) => message(process(&job)),
@@ -227,7 +273,8 @@ fn run(job: Job, fonts: &FontBook) -> Done {
                     tracing::info!(path = %path.display(), "image saved");
                     Done {
                         message: format!("Saved {}", path.display()),
-                        saved: Some((export.name, export.doc)),
+                        saved: Some((export.generation, export.doc)),
+                        failed_export: None,
                     }
                 }
                 Err(e) => message(failed("saving", &e)),
@@ -242,10 +289,14 @@ fn run(job: Job, fonts: &FontBook) -> Done {
                     tracing::info!(path = %p.display(), "image exported");
                     Done {
                         message: format!("Exported {}", p.display()),
-                        saved: Some((export.name, export.doc)),
+                        saved: Some((export.generation, export.doc)),
+                        failed_export: None,
                     }
                 }
-                Err(e) => message(failed("exporting", &e)),
+                Err(e) => Done {
+                    failed_export: Some(export.generation),
+                    ..message(failed("exporting", &e))
+                },
             }
         }
     }
@@ -484,6 +535,7 @@ mod tests {
             doc,
             image: std::sync::Arc::new(RgbaImage::new(3, 3)),
             name: "x".into(),
+            generation: 7,
         };
         // The image does not match the document: rendering fails cleanly, nothing is written.
         let done = run(Job::QuickExport(export), &FontBook::bundled());

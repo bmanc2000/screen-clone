@@ -151,8 +151,12 @@ struct App {
     quitting: bool,
     /// The editor was hidden for a capture started from it; show it again if that is cancelled.
     restore_editor: bool,
-    /// Whether the editor window could be excluded from screen captures; `None` until tried.
-    capture_exclusion: Option<bool>,
+    /// The editor window's handle, refreshed every frame.
+    hwnd: Option<isize>,
+    /// The window excluded from captures until the pending snapshot is taken.
+    excluded: Option<isize>,
+    /// Automatic exports of replaced documents, kept until written.
+    pending: output::PendingExports,
     /// The theme preference last written to the settings file.
     saved_theme: egui::ThemePreference,
     /// A Save as dialog is open (on its own thread).
@@ -252,7 +256,9 @@ impl App {
             editor: Editor::new(fonts),
             quitting: false,
             restore_editor: false,
-            capture_exclusion: None,
+            hwnd: None,
+            excluded: None,
+            pending: output::PendingExports::default(),
             saved_theme,
             dialog_open: Arc::default(),
         })
@@ -348,10 +354,10 @@ impl App {
     fn open_in_editor(&mut self, ctx: &egui::Context, img: RgbaImage, name: String) {
         // Until the M3 library keeps documents, unsaved annotations would be lost when a new
         // capture replaces them: export them first (as `<name>_edited.png`, like Ctrl+E).
-        if self.editor.is_edited()
-            && let Some(e) = self.editor.export()
-        {
+        // The export stays in memory until it is written; a failure is offered for retry.
+        if let Some(e) = self.editor.take_unsaved() {
             tracing::info!(name = %e.name, "exporting unsaved edits before opening a new capture");
+            self.pending.track(e.clone());
             self.send(output::Job::QuickExport(e));
         }
         self.editor.open(ctx, img, name);
@@ -376,24 +382,34 @@ impl App {
                 if self.overlay.is_some() || self.delayed_capture.is_some() {
                     return;
                 }
-                if self.capture_exclusion == Some(true) {
-                    // Windows already leaves the editor out of screenshots.
-                    self.open_overlay();
-                    return;
-                }
-                // Fallback: hide the editor first so it is not in the capture; the freeze
-                // happens once the window is gone.
-                self.restore_editor = true;
-                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
-                let at = Instant::now() + HIDE_BEFORE_CAPTURE;
-                self.delayed_capture = Some(at);
-                ctx.request_repaint_after(HIDE_BEFORE_CAPTURE);
+                // Keep the editor out of the capture: preferably by asking Windows to exclude it
+                // just for this snapshot (it stays visible, and screen sharing sees it the rest
+                // of the time); otherwise hide it. Either way the freeze waits for the change
+                // to reach the screen.
+                let delay = if let Some(h) = self.hwnd
+                    && sc_capture::exclude_from_capture(h, true)
+                {
+                    self.excluded = Some(h);
+                    EXCLUDE_BEFORE_CAPTURE
+                } else {
+                    self.restore_editor = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                    HIDE_BEFORE_CAPTURE
+                };
+                self.delayed_capture = Some(Instant::now() + delay);
+                ctx.request_repaint_after(delay);
             }
             editor::Action::OpenLibrary => self.set_status("The library arrives in milestone M3"),
             editor::Action::Copy => {
                 if let Some(e) = self.editor.export() {
                     self.send(output::Job::Copy(e));
                 }
+            }
+            editor::Action::RetryExports => {
+                for e in self.pending.retry() {
+                    self.send(output::Job::QuickExport(e));
+                }
+                self.editor.set_alert(None);
             }
             editor::Action::QuickExport => {
                 if let Some(e) = self.editor.export() {
@@ -446,7 +462,17 @@ impl App {
         }
     }
 
+    /// Lets captures see the editor window again after an excluded snapshot.
+    fn end_capture_exclusion(&mut self) {
+        if let Some(h) = self.excluded.take()
+            && !sc_capture::exclude_from_capture(h, false)
+        {
+            tracing::warn!("could not restore the editor window's capture affinity");
+        }
+    }
+
     fn cancel_delayed_capture(&mut self) {
+        self.end_capture_exclusion();
         if self.delayed_capture.take().is_some() {
             tracing::info!("delayed capture cancelled");
             self.set_status("Delayed capture cancelled");
@@ -502,8 +528,18 @@ impl eframe::App for App {
         }
         while let Ok(done) = self.saved_rx.try_recv() {
             self.set_status(&done.message);
-            if let Some((name, doc)) = done.saved {
-                self.editor.mark_saved(&name, doc);
+            if self.pending.finished(&done) {
+                tracing::error!("an automatic export of earlier edits failed; kept for retry");
+                let failed = self.pending.failed_count();
+                self.editor.set_alert(Some(format!(
+                    "Edits to {failed} earlier capture(s) could not be saved. {}",
+                    done.message
+                )));
+            } else if self.pending.failed_count() == 0 {
+                self.editor.set_alert(None);
+            }
+            if let Some((generation, doc)) = done.saved {
+                self.editor.mark_saved(generation, doc);
             }
         }
         // Closing the window hides it to the tray; Quit in the tray menu really quits.
@@ -516,6 +552,7 @@ impl eframe::App for App {
             if now >= at {
                 self.cancel_delay_item.set_enabled(false);
                 self.open_overlay();
+                self.end_capture_exclusion();
                 if self.overlay.is_none() && std::mem::take(&mut self.restore_editor) {
                     show_window(ctx);
                 }
@@ -527,11 +564,7 @@ impl eframe::App for App {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
-        if self.capture_exclusion.is_none() {
-            let ok = exclude_window_from_capture(frame);
-            tracing::info!(ok, "excluding the editor window from screen captures");
-            self.capture_exclusion = Some(ok);
-        }
+        self.hwnd = window_handle(frame);
         let pref = ui.ctx().options(|o| o.theme_preference);
         if pref != self.saved_theme {
             self.saved_theme = pref;
@@ -589,12 +622,15 @@ impl eframe::App for App {
 /// How long the editor is given to disappear before a capture started from it freezes the screen.
 const HIDE_BEFORE_CAPTURE: Duration = Duration::from_millis(250);
 
-/// Asks Windows to leave the editor window out of every screen capture.
-fn exclude_window_from_capture(frame: &eframe::Frame) -> bool {
+/// How long Windows is given to apply the capture exclusion before the screen is frozen.
+const EXCLUDE_BEFORE_CAPTURE: Duration = Duration::from_millis(60);
+
+/// The editor window's Win32 handle.
+fn window_handle(frame: &eframe::Frame) -> Option<isize> {
     use raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
     match frame.window_handle().map(|h| h.as_raw()) {
-        Ok(RawWindowHandle::Win32(h)) => sc_capture::exclude_from_capture(h.hwnd.get()),
-        _ => false,
+        Ok(RawWindowHandle::Win32(h)) => Some(h.hwnd.get()),
+        _ => None,
     }
 }
 

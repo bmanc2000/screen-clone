@@ -113,11 +113,24 @@ pub fn bring_to_front(window_title: &str) -> bool {
     ffi::bring_to_front(window_title)
 }
 
-/// Asks Windows to leave the top-level window `hwnd` (one of this process's) out of every
-/// screen capture, ours included, so the editor never appears in its own screenshots.
-/// Returns false when the call fails (Windows before 10 2004, or a bad handle).
-pub fn exclude_from_capture(hwnd: isize) -> bool {
-    ffi::exclude_from_capture(hwnd)
+/// First Windows build (10 version 2004) where `WDA_EXCLUDEFROMCAPTURE` removes a window from
+/// captures; older builds treat it like `WDA_MONITOR` and show a black box instead.
+const EXCLUDE_FROM_CAPTURE_BUILD: u32 = 19041;
+
+/// Whether this Windows can leave a window out of screen captures.
+pub fn supports_capture_exclusion() -> bool {
+    ffi::os_build().is_some_and(|b| b >= EXCLUDE_FROM_CAPTURE_BUILD)
+}
+
+/// Leaves the top-level window `hwnd` (one of this process's) out of screen captures while
+/// `exclude` is true, and restores normal capture when it is false. Meant to be switched on only
+/// around a capture, so screen sharing and other tools still see the window otherwise.
+/// Returns false when unsupported (see [`supports_capture_exclusion`]) or when the call fails.
+pub fn exclude_from_capture(hwnd: isize, exclude: bool) -> bool {
+    if exclude && !supports_capture_exclusion() {
+        return false;
+    }
+    ffi::set_capture_exclusion(hwnd, exclude)
 }
 
 #[allow(unsafe_code)]
@@ -134,16 +147,35 @@ mod ffi {
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         BringWindowToTop, FindWindowW, GetCursorPos, GetForegroundWindow, GetWindowThreadProcessId,
-        SetForegroundWindow, SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE,
+        SetForegroundWindow, SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
     };
 
-    pub fn exclude_from_capture(hwnd: isize) -> bool {
+    pub fn set_capture_exclusion(hwnd: isize, exclude: bool) -> bool {
         if hwnd == 0 {
             return false;
         }
+        let affinity = if exclude {
+            WDA_EXCLUDEFROMCAPTURE
+        } else {
+            WDA_NONE
+        };
         // SAFETY: SetWindowDisplayAffinity only reads the handle; an invalid one makes it fail
         // with FALSE rather than misbehave.
-        unsafe { SetWindowDisplayAffinity(hwnd as _, WDA_EXCLUDEFROMCAPTURE) != 0 }
+        unsafe { SetWindowDisplayAffinity(hwnd as _, affinity) != 0 }
+    }
+
+    /// The real Windows build number (`RtlGetVersion` is not subject to manifest-based version
+    /// lies, unlike `GetVersionEx`).
+    pub fn os_build() -> Option<u32> {
+        use windows_sys::Wdk::System::SystemServices::RtlGetVersion;
+        use windows_sys::Win32::System::SystemInformation::OSVERSIONINFOW;
+        // SAFETY: an all-zero OSVERSIONINFOW is valid; its size field is set before the call,
+        // which only writes into the struct.
+        let mut info: OSVERSIONINFOW = unsafe { std::mem::zeroed() };
+        info.dwOSVersionInfoSize = u32::try_from(std::mem::size_of::<OSVERSIONINFOW>()).ok()?;
+        // SAFETY: `info` is a valid, correctly sized OSVERSIONINFOW for the duration of the call.
+        let status = unsafe { RtlGetVersion(&raw mut info) };
+        (status == 0).then_some(info.dwBuildNumber)
     }
 
     use crate::geometry::PxPoint;
@@ -201,6 +233,21 @@ mod ffi {
             }
             ok
         }
+    }
+}
+
+#[cfg(test)]
+mod affinity_tests {
+    #[test]
+    fn os_build_is_readable() {
+        // Every supported Windows reports a build number; this dev machine is Windows 11.
+        assert!(super::ffi::os_build().is_some_and(|b| b > 10_000));
+    }
+
+    #[test]
+    fn a_null_window_is_never_excluded() {
+        assert!(!super::exclude_from_capture(0, true));
+        assert!(!super::exclude_from_capture(0, false));
     }
 }
 

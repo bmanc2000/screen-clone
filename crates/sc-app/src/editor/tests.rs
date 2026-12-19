@@ -208,6 +208,70 @@ fn typing_in_a_text_box_does_not_trigger_shortcuts() {
     assert_eq!(objects(&h), 1, "Delete edited the text, not the shape");
 }
 
+#[test]
+fn text_still_being_typed_counts_as_unsaved() {
+    let mut h = harness();
+    h.key_press(Key::T);
+    h.run();
+    let at = screen(&h, 150.0, 150.0);
+    h.hover_at(at);
+    h.run();
+    h.drag_at(at);
+    h.run();
+    h.drop_at(at);
+    h.run();
+    h.run();
+    h.event(egui::Event::Text("note".into()));
+    h.run();
+    assert_eq!(objects(&h), 0, "not committed yet");
+    assert_eq!(
+        h.state()
+            .editor
+            .state()
+            .unwrap()
+            .text_edit()
+            .map(|t| t.text.as_str()),
+        Some("note")
+    );
+    let unsaved = h
+        .state_mut()
+        .editor
+        .take_unsaved()
+        .expect("typing is an edit");
+    assert!(
+        matches!(&unsaved.doc.objects[0].kind, ObjectKind::Text { text, .. } if text == "note")
+    );
+}
+
+#[test]
+fn saved_results_only_apply_to_their_own_document() {
+    use sc_core::Point;
+    let ctx = egui::Context::default();
+    let mut ed = Editor::new(FontBook::bundled());
+    let img = || image::RgbaImage::from_pixel(50, 50, image::Rgba([1, 2, 3, 255]));
+    let edit = |ed: &mut Editor| {
+        let st = ed.state_mut().unwrap();
+        st.set_tool(Tool::Shape);
+        st.pointer_down(Point::new(5.0, 5.0), 1.0);
+        st.pointer_drag(Point::new(30.0, 30.0), 1.0);
+        st.pointer_up();
+    };
+    // Two captures in the same second share a name.
+    ed.open(&ctx, img(), "2026-12-19_10-00-00".into());
+    edit(&mut ed);
+    let first = ed.take_unsaved().unwrap();
+    ed.open(&ctx, img(), "2026-12-19_10-00-00".into());
+    edit(&mut ed);
+    assert_ne!(first.generation, ed.export().unwrap().generation);
+    // The first document's export finishing late must not clear the second's edits.
+    let current = ed.export().unwrap().doc;
+    ed.mark_saved(first.generation, current);
+    assert!(ed.is_edited());
+    let second = ed.export().unwrap();
+    ed.mark_saved(second.generation, second.doc);
+    assert!(!ed.is_edited());
+}
+
 /// Times the old approach (re-render every annotation over the whole canvas on each pointer
 /// move) against the layered one (re-render a tile around the dragged object) on a 4K capture.
 #[test]

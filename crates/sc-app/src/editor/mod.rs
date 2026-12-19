@@ -40,6 +40,8 @@ pub enum Action {
     Copy,
     SaveAs,
     QuickExport,
+    /// Retry the exports reported in the alert bar.
+    RetryExports,
 }
 
 /// What the app needs to export the current image.
@@ -49,6 +51,9 @@ pub struct Export {
     pub image: Arc<image::RgbaImage>,
     /// File stem suggested for saving, e.g. `2026-12-19_10-04-31`.
     pub name: String,
+    /// Which opened document this is: unique per [`Editor::open`], unlike `name`, which two
+    /// captures in the same second share.
+    pub generation: u64,
 }
 
 struct OpenImage {
@@ -57,6 +62,7 @@ struct OpenImage {
     /// The image premultiplied, for rendering canvas tiles. `None` only for an empty image.
     pixels: Option<sc_render::Pixmap>,
     name: String,
+    generation: u64,
     base: TextureHandle,
 }
 
@@ -76,7 +82,8 @@ struct Layers {
     /// What the static layer was rendered from: the objects it includes and the scale.
     static_key: Option<(Vec<Object>, u32)>,
     active: Option<Layer>,
-    active_key: Option<(u64, u32)>,
+    /// Revision, scale, active object and the text being edited (left out of the tile).
+    active_key: Option<(u64, u32, sc_core::ObjectId, Option<sc_core::ObjectId>)>,
 }
 
 /// The editor window's state.
@@ -92,6 +99,12 @@ pub struct Editor {
     focused_text: Option<sc_core::ObjectId>,
     /// Fonts already handed to egui for the inline text box, by name.
     egui_fonts: std::collections::HashSet<String>,
+    /// Counts [`Editor::open`] calls; see [`Export::generation`].
+    generation: u64,
+    /// See [`Editor::set_alert`].
+    alert: Option<String>,
+    /// A new text box is still claiming keyboard focus from the click that opened it.
+    focus_settling: bool,
 }
 
 impl std::fmt::Debug for Editor {
@@ -123,11 +136,15 @@ impl Editor {
             title: String::new(),
             focused_text: None,
             egui_fonts: std::collections::HashSet::new(),
+            generation: 0,
+            alert: None,
+            focus_settling: false,
         }
     }
 
     /// Opens `image` for editing, replacing whatever was open.
     pub fn open(&mut self, ctx: &egui::Context, image: image::RgbaImage, name: String) {
+        self.generation += 1;
         let size = Size::new(image.width(), image.height());
         let base = ctx.load_texture(
             "editor-base",
@@ -144,6 +161,7 @@ impl Editor {
             image: Arc::new(image),
             pixels,
             name,
+            generation: self.generation,
             base,
         });
         self.view = View::default();
@@ -156,11 +174,32 @@ impl Editor {
         self.open.as_ref().is_some_and(|o| o.state.is_edited())
     }
 
-    /// Marks `doc` as saved if it belongs to the image still open (named `name`).
-    pub fn mark_saved(&mut self, name: &str, doc: Document) {
-        if let Some(o) = self.open.as_mut().filter(|o| o.name == name) {
+    /// Marks `doc` as saved if it belongs to the document still open (`generation`).
+    pub fn mark_saved(&mut self, generation: u64, doc: Document) {
+        if let Some(o) = self.open.as_mut().filter(|o| o.generation == generation) {
             o.state.mark_saved(doc);
         }
+    }
+
+    /// The open document if it has unsaved changes, counting text still being typed (which is
+    /// committed first).
+    pub fn take_unsaved(&mut self) -> Option<Export> {
+        self.open.as_mut()?.state.commit_text();
+        if self.is_edited() {
+            self.export()
+        } else {
+            None
+        }
+    }
+
+    /// A message shown in a bar above the canvas until cleared, with a Retry button.
+    pub fn set_alert(&mut self, alert: Option<String>) {
+        self.alert = alert;
+    }
+
+    #[cfg(test)]
+    pub fn state_mut(&mut self) -> Option<&mut EditorState> {
+        self.open.as_mut().map(|o| &mut o.state)
     }
 
     #[cfg(test)]
@@ -176,6 +215,7 @@ impl Editor {
             doc: open.state.doc().clone(),
             image: Arc::clone(&open.image),
             name: open.name.clone(),
+            generation: open.generation,
         })
     }
 
@@ -204,6 +244,22 @@ impl Editor {
                     .inner_margin(egui::Margin::symmetric(12, 10)),
             )
             .show(ui, |ui| self.top_bar(ui, &mut actions));
+        if let Some(alert) = &self.alert {
+            egui::Panel::top("editor-alert")
+                .frame(
+                    egui::Frame::new()
+                        .fill(t.danger.gamma_multiply(0.18))
+                        .inner_margin(egui::Margin::symmetric(16, 8)),
+                )
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new(alert).color(t.text));
+                        if ui.button("Retry").clicked() {
+                            actions.push(Action::RetryExports);
+                        }
+                    });
+                });
+        }
 
         if self.open.is_none() {
             egui::CentralPanel::default()
@@ -1099,8 +1155,16 @@ impl Editor {
         ui.ctx()
             .accesskit_node_builder(resp.id, |b| b.set_label("Annotation text"));
         if self.focused_text != Some(id) {
-            resp.request_focus();
             self.focused_text = Some(id);
+            self.focus_settling = true;
+        }
+        if self.focus_settling {
+            // The click that opened the box ends on the canvas, and egui moves focus away
+            // on that release; keep claiming focus until the click is over.
+            resp.request_focus();
+            if !ui.input(|i| i.pointer.any_down() || i.pointer.any_released()) {
+                self.focus_settling = false;
+            }
         } else if resp.lost_focus() {
             open.state.commit_text();
             self.focused_text = None;
@@ -1144,9 +1208,12 @@ fn text_family(
     registered: &mut std::collections::HashSet<String>,
     style: &Style,
 ) -> egui::FontFamily {
-    let (name, bytes) = fonts.font_file(&style.font_family, style.bold);
+    let name = fonts.font_name(&style.font_family, style.bold);
     let family = egui::FontFamily::Name(name.as_str().into());
-    if registered.insert(name.clone()) {
+    if !registered.contains(&name) {
+        // Copy the font only once, the first time it is needed.
+        let (_, bytes) = fonts.font_file(&style.font_family, style.bold);
+        registered.insert(name.clone());
         ctx.add_font(egui::epaint::text::FontInsert::new(
             &name,
             egui::FontData::from_owned(bytes),
@@ -1203,7 +1270,7 @@ fn refresh_layers(
         let old = layers.static_layer.take();
         layers.static_layer = area.and_then(|a| {
             let pm = sc_render::render_region(doc, pixels, a, scale, fonts, &in_static)?;
-            upload(ctx, "editor-static", old, &pm, a)
+            upload(ctx, "editor-static", old, &pm, a, scale)
         });
         layers.static_key = Some((objs, scale_key));
     }
@@ -1213,7 +1280,7 @@ fn refresh_layers(
         layers.active_key = None;
         return;
     };
-    let key = (st.revision(), scale_key);
+    let key = (st.revision(), scale_key, o.id, skip);
     if layers.active_key == Some(key) {
         return;
     }
@@ -1223,7 +1290,7 @@ fn refresh_layers(
     let old = layers.active.take();
     layers.active = PixelRect::covering(sc_render::paint_bounds(o), w, h).and_then(|a| {
         let pm = sc_render::render_region(doc, pixels, a, scale, fonts, &all)?;
-        upload(ctx, "editor-active", old, &pm, a)
+        upload(ctx, "editor-active", old, &pm, a, scale)
     });
     layers.active_key = Some(key);
 }
@@ -1235,6 +1302,7 @@ fn upload(
     old: Option<Layer>,
     pm: &sc_render::Pixmap,
     area: PixelRect,
+    scale: f32,
 ) -> Option<Layer> {
     let max = ctx.input(|i| i.max_texture_side);
     let size = [pm.width() as usize, pm.height() as usize];
@@ -1248,9 +1316,11 @@ fn upload(
     }
     let image = ColorImage::from_rgba_premultiplied(size, pm.data());
     #[allow(clippy::cast_precision_loss)]
+    // The tile's pixel size is rounded up, so it covers size / scale document pixels, a little
+    // more than `area`; drawing it over exactly `area` would stretch it.
     let rect = Rect::from_min_size(
         pos2(area.x as f32, area.y as f32),
-        vec2(area.width as f32, area.height as f32),
+        vec2(pm.width() as f32 / scale, pm.height() as f32 / scale),
     );
     Some(match old {
         Some(mut l) => {

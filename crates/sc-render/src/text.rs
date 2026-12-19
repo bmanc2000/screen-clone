@@ -88,7 +88,20 @@ impl FontBook {
     /// load the very same font (the editor's inline text box does).
     pub fn font_file(&self, family: &str, bold: bool) -> (String, Vec<u8>) {
         let (font, real_bold) = self.resolve(family, bold);
-        let name = if std::ptr::eq(
+        (
+            self.name_of(&font, family, real_bold),
+            font.font_data().to_vec(),
+        )
+    }
+
+    /// The name [`font_file`](Self::font_file) gives, without copying the font.
+    pub fn font_name(&self, family: &str, bold: bool) -> String {
+        let (font, real_bold) = self.resolve(family, bold);
+        self.name_of(&font, family, real_bold)
+    }
+
+    fn name_of(&self, font: &FontArc, family: &str, real_bold: bool) -> String {
+        if std::ptr::eq(
             font.font_data().as_ptr(),
             self.fallback.font_data().as_ptr(),
         ) {
@@ -99,8 +112,7 @@ impl FontBook {
                 family.trim().to_lowercase(),
                 if real_bold { "bold" } else { "regular" }
             )
-        };
-        (name, font.font_data().to_vec())
+        }
     }
 
     /// Loads `family` now, so the first render that needs it does not read the disk.
@@ -370,6 +382,7 @@ mod tests {
     fn font_files_are_named_by_what_was_loaded() {
         let (name, bytes) = FontBook::bundled().font_file("Segoe UI", true);
         assert_eq!(name, "sc-bundled");
+        assert_eq!(FontBook::bundled().font_name("Segoe UI", true), name);
         assert_eq!(bytes, epaint_default_fonts::UBUNTU_LIGHT);
     }
 

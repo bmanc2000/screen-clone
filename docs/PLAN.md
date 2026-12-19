@@ -270,6 +270,26 @@ Notes:
   - Not verified by hand: the capture exclusion during a real capture (the call returned
     success on this machine), and the egui text box matching rendered line breaks exactly.
 
+- 2026-12-19 (second review of `2c7675b`): all 5 findings and both nits fixed.
+  - Text still being typed counts as an unsaved edit: `Editor::take_unsaved()` commits it
+    before deciding whether to auto-export (kittest).
+  - Each opened document gets a generation number; save results carry it, so a late export of
+    an earlier same-second capture cannot mark the new document saved (test).
+  - Auto-exports of replaced documents stay in memory (`output::PendingExports`) until the
+    worker reports success; a failure logs an error and shows a persistent bar above the
+    canvas with Retry (unit test of the tracking).
+  - `WDA_EXCLUDEFROMCAPTURE` is now set only around a "New capture" snapshot (60 ms to take
+    effect) and reset to `WDA_NONE` straight after, so screen sharing still sees the editor.
+    It is used only on Windows build 19041+ (checked with `RtlGetVersion`); otherwise, or if
+    the call fails, the editor is hidden for 250 ms as before.
+  - The inline text box copies a font's bytes only the first time it registers the font.
+  - Zoomed-out tiles are drawn over their true size / scale, so there is no sub-pixel stretch;
+    the active tile's cache key includes the active object and the text being edited.
+  - Found while testing: a plain click with the Text tool could lose the new box, because egui
+    moved focus away on the click's release. The box now keeps claiming focus until the click
+    is over.
+  - Not verified by hand: the capture exclusion during a real "New capture".
+
 ## M3 `.scln` and library
 
 - [ ] `sc-format` writer and reader, atomic save, version checks
