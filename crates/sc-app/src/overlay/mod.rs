@@ -12,6 +12,7 @@ use eframe::egui::{
 use sc_capture::{MonitorMapping, PxPoint, PxRect, Snapshot};
 
 pub use state::Outcome;
+
 use state::{Handle, Key, OverlayState, Tool, ToolbarAction};
 
 const ACCENT: Color32 = Color32::from_rgb(0x8B, 0x6C, 0xFF);
@@ -24,17 +25,36 @@ const GRAB_RADIUS_PT: f32 = 6.0;
 const MAG_RADIUS: i32 = 7;
 /// Size of one magnified pixel, in points.
 const MAG_CELL: f32 = 9.0;
+/// Frames an overlay window may take to land on its monitor before the capture is abandoned.
+const VERIFY_FRAMES: u32 = 90;
+/// Allowed difference, in pixels, between a window's measured and expected monitor bounds
+/// (points-to-pixels rounding at fractional scales).
+const VERIFY_TOLERANCE: u32 = 2;
+/// Times to retry taking keyboard focus for the overlay.
+const FOCUS_ATTEMPTS: u32 = 5;
+
+/// One overlay window, created with `with_monitor(slot index)`.
+#[derive(Debug, Clone, Copy)]
+struct Slot {
+    /// The snapshot frame this window shows. Starts equal to the slot index and is corrected if
+    /// the window turns out to cover a different monitor.
+    frame: usize,
+    verified: bool,
+    frames_waited: u32,
+}
 
 /// A running capture overlay.
 pub struct Overlay {
     snapshot: Snapshot,
     state: OverlayState,
     textures: Vec<TextureHandle>,
-    /// Makes viewport ids unique per capture, so each capture gets fresh windows.
+    slots: Vec<Slot>,
+    /// Makes viewport ids and window titles unique per capture.
     session: u64,
-    /// Index of the monitor that shows the toolbar and gets keyboard focus.
+    /// Index of the frame (monitor) that shows the toolbar and gets keyboard focus.
     home: usize,
-    focus_sent: bool,
+    focus_attempts: u32,
+    last_focus_attempt: Option<std::time::Instant>,
 }
 
 impl std::fmt::Debug for Overlay {
@@ -63,9 +83,11 @@ impl Overlay {
             snapshot,
             state,
             textures: Vec::new(),
+            slots: Vec::new(),
             session,
             home,
-            focus_sent: false,
+            focus_attempts: 0,
+            last_focus_attempt: None,
         }
     }
 
@@ -88,32 +110,43 @@ impl Overlay {
     /// Shows (or keeps showing) every monitor's overlay window. Call once per frame of the root.
     pub fn show(&mut self, ctx: &egui::Context) {
         if self.textures.is_empty() {
+            let max_side = ctx.input(|i| i.max_texture_side);
             self.textures = self
                 .snapshot
                 .frames()
                 .iter()
                 .enumerate()
                 .map(|(i, f)| {
-                    let size = [f.image.width() as usize, f.image.height() as usize];
-                    let img = ColorImage::from_rgba_unmultiplied(size, f.image.as_raw());
-                    ctx.load_texture(format!("overlay-{i}"), img, TextureOptions::NEAREST)
+                    ctx.load_texture(
+                        format!("overlay-{i}"),
+                        texture_image(&f.image, max_side),
+                        TextureOptions::NEAREST,
+                    )
+                })
+                .collect();
+            self.slots = (0..self.textures.len())
+                .map(|frame| Slot {
+                    frame,
+                    verified: false,
+                    frames_waited: 0,
                 })
                 .collect();
         }
-        for index in 0..self.snapshot.frames().len() {
-            let id = ViewportId::from_hash_of(("screen-clone-overlay", self.session, index));
-            // `with_monitor` makes the window borderless fullscreen on that monitor. Its index
-            // follows winit's monitor order, which like xcap's comes from EnumDisplayMonitors.
+        for slot in 0..self.slots.len() {
+            let id = ViewportId::from_hash_of(("screen-clone-overlay", self.session, slot));
+            // `with_monitor` makes the window borderless fullscreen on winit's monitor `slot`.
+            // winit and xcap both list monitors with EnumDisplayMonitors, so the orders should
+            // agree; `verify_slot` checks this and re-matches by position if they do not.
             let builder = ViewportBuilder::default()
-                .with_title("Screen Clone capture")
+                .with_title(self.window_title(slot))
                 .with_decorations(false)
                 .with_resizable(false)
                 .with_taskbar(false)
                 .with_window_level(WindowLevel::AlwaysOnTop)
-                .with_active(index == self.home)
-                .with_monitor(index);
+                .with_active(slot == self.home)
+                .with_monitor(slot);
             ctx.show_viewport_immediate(id, builder, |ui, _class| {
-                self.monitor_ui(ui, index);
+                self.monitor_ui(ui, slot);
             });
             if self.state.outcome().is_some() {
                 break;
@@ -121,20 +154,29 @@ impl Overlay {
         }
     }
 
-    fn monitor_ui(&mut self, ui: &mut egui::Ui, index: usize) {
+    fn window_title(&self, slot: usize) -> String {
+        format!("Screen Clone capture {}-{slot}", self.session)
+    }
+
+    fn monitor_ui(&mut self, ui: &mut egui::Ui, slot: usize) {
         let ctx = ui.ctx().clone();
+        self.verify_slot(&ctx, slot);
+        let index = self.slots[slot].frame;
         let monitor = self.snapshot.frames()[index].monitor.rect;
         let screen = ctx.content_rect();
         let map = MonitorMapping::new(monitor, screen.width());
-
-        if index == self.home && !self.focus_sent {
-            ctx.send_viewport_cmd(ViewportCommand::Focus);
-            self.focus_sent = true;
+        let is_home = index == self.home;
+        if is_home && self.slots[slot].verified {
+            self.ensure_focus(&ctx, slot);
         }
 
         // Toolbar first, so its rectangle is known when deciding who gets a click.
-        let toolbar_rect = (index == self.home).then(|| self.toolbar(&ctx, screen));
-        self.handle_input(&ctx, &map, toolbar_rect);
+        let toolbar_rect = is_home.then(|| self.toolbar(&ctx, screen));
+        if self.slots[slot].verified {
+            self.handle_input(&ctx, &map, toolbar_rect);
+        } else if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.state.key(Key::Escape, false);
+        }
 
         let painter = ui.painter();
         painter.image(
@@ -145,6 +187,82 @@ impl Overlay {
         );
         self.paint_selection(painter, &map, screen);
         self.paint_magnifier(painter, &map, screen);
+    }
+
+    /// Checks that slot's window really covers the monitor whose frame it shows, re-matching by
+    /// position if winit and xcap ordered monitors differently. Gives up (cancelling the capture)
+    /// if a window never lands on any captured monitor, e.g. when winit sees fewer monitors.
+    fn verify_slot(&mut self, ctx: &egui::Context, slot: usize) {
+        if self.slots[slot].verified {
+            return;
+        }
+        let ppp = ctx.pixels_per_point();
+        let measured = ctx.input(|i| i.viewport().inner_rect).map(|r| {
+            #[allow(clippy::cast_possible_truncation)]
+            let px = |v: f32| (v * ppp).round() as i32;
+            PxRect::from_edges(px(r.min.x), px(r.min.y), px(r.max.x), px(r.max.y))
+        });
+        let frames = self.snapshot.frames();
+        let expected = frames[self.slots[slot].frame].monitor.rect;
+        let s = &mut self.slots[slot];
+        match measured {
+            Some(m) if m.approx_eq(&expected, VERIFY_TOLERANCE) => s.verified = true,
+            Some(m) => {
+                if let Some(j) = frames
+                    .iter()
+                    .position(|f| f.monitor.rect.approx_eq(&m, VERIFY_TOLERANCE))
+                {
+                    tracing::info!(slot, frame = j, "overlay window re-matched to its monitor");
+                    s.frame = j;
+                    s.verified = true;
+                }
+            }
+            None => {}
+        }
+        if s.verified {
+            return;
+        }
+        s.frames_waited += 1;
+        if s.frames_waited > VERIFY_FRAMES {
+            tracing::error!(
+                slot,
+                ?measured,
+                ?expected,
+                "an overlay window did not land on a captured monitor; cancelling"
+            );
+            self.state.key(Key::Escape, false);
+        } else {
+            ctx.request_repaint();
+        }
+    }
+
+    /// Makes sure the home overlay has keyboard focus. After a delayed capture Windows' foreground
+    /// lock can refuse a plain focus request, so fall back to a Win32 call.
+    fn ensure_focus(&mut self, ctx: &egui::Context, slot: usize) {
+        if ctx.input(|i| i.viewport().focused) == Some(true)
+            || self.focus_attempts >= FOCUS_ATTEMPTS
+        {
+            return;
+        }
+        let now = std::time::Instant::now();
+        let due = self
+            .last_focus_attempt
+            .is_none_or(|t| now.duration_since(t) >= std::time::Duration::from_millis(150));
+        if due {
+            ctx.send_viewport_cmd(ViewportCommand::Focus);
+            if self.focus_attempts > 0 {
+                let ok = sc_capture::bring_to_front(&self.window_title(slot));
+                tracing::debug!(ok, attempt = self.focus_attempts, "forcing overlay focus");
+            }
+            self.focus_attempts += 1;
+            self.last_focus_attempt = Some(now);
+            if self.focus_attempts == FOCUS_ATTEMPTS {
+                tracing::warn!(
+                    "the overlay could not take keyboard focus; use the mouse or toolbar"
+                );
+            }
+        }
+        ctx.request_repaint_after(std::time::Duration::from_millis(150));
     }
 
     fn handle_input(&mut self, ctx: &egui::Context, map: &MonitorMapping, toolbar: Option<Rect>) {
@@ -286,15 +404,6 @@ impl Overlay {
         if !map.monitor.contains(p) {
             return;
         }
-        let Some(frame_index) = self
-            .snapshot
-            .frames()
-            .iter()
-            .position(|f| f.monitor.rect.contains(p))
-        else {
-            return;
-        };
-        let frame = &self.snapshot.frames()[frame_index].monitor.rect;
         #[allow(clippy::cast_precision_loss)]
         let span = (2 * MAG_RADIUS + 1) as f32;
         let side = span * MAG_CELL;
@@ -309,16 +418,39 @@ impl Overlay {
         }
         let zoom = Rect::from_min_size(origin, Vec2::splat(side));
 
-        // UV of the pixels around `p` in that monitor's texture (may run off the edge: clamped).
-        #[allow(clippy::cast_precision_loss)]
-        let uv = {
-            let (fw, fh) = (frame.width as f32, frame.height as f32);
-            let lx = (p.x - frame.x - MAG_RADIUS) as f32;
-            let ly = (p.y - frame.y - MAG_RADIUS) as f32;
-            Rect::from_min_size(Pos2::new(lx / fw, ly / fh), Vec2::new(span / fw, span / fh))
-        };
         painter.rect_filled(zoom.expand(3.0), 4.0, PANEL);
-        painter.image(self.textures[frame_index].id(), zoom, uv, Color32::WHITE);
+        // Draw the part of the window each monitor covers; pixels off every monitor stay empty
+        // rather than repeating the edge.
+        let window = PxRect::from_edges(
+            p.x - MAG_RADIUS,
+            p.y - MAG_RADIUS,
+            p.x + MAG_RADIUS + 1,
+            p.y + MAG_RADIUS + 1,
+        );
+        for (frame, texture) in self.snapshot.frames().iter().zip(&self.textures) {
+            let f = frame.monitor.rect;
+            let Some(part) = window.intersect(&f) else {
+                continue;
+            };
+            #[allow(clippy::cast_precision_loss)]
+            let (dest, uv) = {
+                let cell = |v: i32| v as f32 * MAG_CELL;
+                let dest = Rect::from_min_size(
+                    zoom.min + Vec2::new(cell(part.x - window.x), cell(part.y - window.y)),
+                    Vec2::new(part.width as f32 * MAG_CELL, part.height as f32 * MAG_CELL),
+                );
+                let (fw, fh) = (f.width as f32, f.height as f32);
+                let uv = Rect::from_min_max(
+                    Pos2::new((part.x - f.x) as f32 / fw, (part.y - f.y) as f32 / fh),
+                    Pos2::new(
+                        (part.right() - f.x) as f32 / fw,
+                        (part.bottom() - f.y) as f32 / fh,
+                    ),
+                );
+                (dest, uv)
+            };
+            painter.image(texture.id(), dest, uv, Color32::WHITE);
+        }
         let grid = Stroke::new(0.5, Color32::from_white_alpha(40));
         for i in 1..=(2 * MAG_RADIUS) {
             #[allow(clippy::cast_precision_loss)]
@@ -449,7 +581,44 @@ impl Overlay {
     }
 }
 
+/// The image to upload for a monitor: the capture itself, or a downscaled copy when the monitor is
+/// larger than the GPU's maximum texture size (the overlay then shows it slightly softened; the
+/// saved capture always uses the full-resolution pixels).
+fn texture_image(img: &sc_capture::RgbaImage, max_side: usize) -> ColorImage {
+    let (w, h) = img.dimensions();
+    let max = u32::try_from(max_side).unwrap_or(u32::MAX).max(1);
+    if w <= max && h <= max {
+        return ColorImage::from_rgba_unmultiplied([w as usize, h as usize], img.as_raw());
+    }
+    let scale = f64::from(max) / f64::from(w.max(h));
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let (sw, sh) = (
+        ((f64::from(w) * scale).floor() as u32).clamp(1, max),
+        ((f64::from(h) * scale).floor() as u32).clamp(1, max),
+    );
+    tracing::warn!(
+        w,
+        h,
+        max,
+        "monitor is larger than the maximum texture size; downscaling the overlay image"
+    );
+    let small = image::imageops::resize(img, sw, sh, image::imageops::FilterType::Triangle);
+    ColorImage::from_rgba_unmultiplied([sw as usize, sh as usize], small.as_raw())
+}
+
 fn to_rect(map: &MonitorMapping, r: &PxRect) -> Rect {
     let (l, t, rt, b) = map.rect_to_points(r);
     Rect::from_min_max(Pos2::new(l, t), Pos2::new(rt, b))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn oversized_monitor_images_are_downscaled_to_fit() {
+        let img = sc_capture::RgbaImage::new(100, 40);
+        assert_eq!(texture_image(&img, 2048).resolution(), [100, 40]);
+        assert_eq!(texture_image(&img, 50).resolution(), [50, 20]);
+    }
 }

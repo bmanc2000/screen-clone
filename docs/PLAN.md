@@ -75,7 +75,7 @@ Notes:
   fullscreen on that monitor). This avoids a single window spanning monitors of different DPI,
   which Windows resizes on `WM_DPICHANGED`. It relies on winit and xcap listing monitors in the
   same `EnumDisplayMonitors` order. Overlay state is `overlay::state::OverlayState`, a plain struct
-  with 26 unit tests; the egui code in `overlay/mod.rs` only draws it and feeds input.
+  with unit tests; the egui code in `overlay/mod.rs` only draws it and feeds input.
 - 2026-12-19: Interaction model: in Region mode a drag makes a region and a click (under 3 px of
   movement) takes the window under the cursor; a click outside an existing selection clears it.
   Window mode ignores drags. Space takes the monitor under the cursor; Enter or a double-click
@@ -103,6 +103,37 @@ Notes:
   interactive desktop (`cargo test -p sc-capture -- --ignored`; passes locally). The overlay was
   started on a single-monitor machine and ran without errors, but mixed-DPI multi-monitor setups
   and the interactive flow were not exercised by hand.
+- 2026-12-19 (review fixes): saves and clipboard copies run on one `capture-saver` thread; the
+  final file name is reserved with `create_new` (so same-second captures get `_2`, `_3`) and the
+  PNG is written to a unique hidden `.part` file, then renamed over the reservation; both are
+  removed on error. Drags include both end pixels, so corner-to-corner selects the whole desktop
+  in either direction. A pending delayed capture can be cancelled from the main window or the tray
+  menu ("Cancel delayed capture"). A monitor that fails to capture is logged and skipped; capture
+  fails only when none succeed. Each overlay window checks its measured bounds against its
+  monitor (±2 px for fractional-scale rounding), re-matches by position if winit and xcap order
+  monitors differently, and cancels with an error log if a window never lands on a captured
+  monitor within 90 frames. If the home overlay is not focused (e.g. after a delayed capture),
+  it retries `Focus` and then `AttachThreadInput` + `SetForegroundWindow` on its uniquely titled
+  window, up to five times. Monitors larger than the GPU's maximum texture size are downscaled for
+  display only. The magnifier leaves pixels off every monitor empty. The clipboard copy fills
+  inter-monitor gaps with black; the PNG keeps them transparent. Small selections (shorter side up
+  to 4× the grab radius) move when pressed inside instead of grabbing a handle.
+- 2026-12-19: Freeze timing on the dev machine: monitor pixels 57 ms, window list and cursor 4 ms
+  (10 windows). Window enumeration stays on the UI thread for now because the overlay needs it
+  immediately; revisit if it shows up in profiles on busier desktops.
+
+Manual test checklist (run before closing M1; none of these can run in CI):
+
+- [ ] Secondary monitor left of the primary (negative x): region, window and Space captures land
+  on the right pixels
+- [ ] Secondary monitor above the primary (negative y)
+- [ ] Mixed scaling, 100% + 150%: selection edges match the frozen image on both monitors
+- [ ] Drag a region across two monitors; the saved PNG is stitched correctly
+- [ ] Esc cancels the overlay; toolbar Cancel cancels the overlay
+- [ ] "3 s delay", then Cancel in the main window and in the tray menu: no overlay appears
+- [ ] After "3 s delay" the overlay has keyboard focus (arrows and Esc work without clicking)
+- [ ] Pressing the capture hotkey while the overlay is open does nothing
+- [ ] Two captures in the same second both save (`_2` suffix) and the clipboard holds the last one
 
 ## M2 Editor core
 

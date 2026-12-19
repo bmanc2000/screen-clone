@@ -1,9 +1,16 @@
 //! Where a finished capture goes: the clipboard and a PNG in the library folder.
 //! (`.scln` files replace the PNG in milestone M3.)
 
+use std::borrow::Cow;
+use std::fs::{File, OpenOptions};
+use std::io::{self, BufWriter};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{Sender, channel};
 
 use anyhow::{Context as _, Result};
+use image::ImageEncoder as _;
+use image::codecs::png::PngEncoder;
 use sc_capture::RgbaImage;
 
 /// The library folder, `Documents\Screen Clone`, created if missing.
@@ -28,36 +35,150 @@ pub fn local_time(t: std::time::SystemTime) -> jiff::civil::DateTime {
     tz.to_datetime(ts)
 }
 
-/// `dir/stem.png`, or `dir/stem_2.png`, `_3`… when that name is taken.
-pub fn unique_path(dir: &Path, stem: &str) -> PathBuf {
-    let first = dir.join(format!("{stem}.png"));
-    if !first.exists() {
-        return first;
+/// Creates and returns `dir/stem.png`, or `dir/stem_2.png`, `_3`… when that name is taken.
+/// The name is reserved with `create_new`, so two saves in the same second never pick the same one;
+/// the reserved file is empty until [`save_png`] renames the finished image over it.
+fn reserve_path(dir: &Path, stem: &str) -> Result<PathBuf> {
+    for n in 1..=10_000_u32 {
+        let name = if n == 1 {
+            format!("{stem}.png")
+        } else {
+            format!("{stem}_{n}.png")
+        };
+        let path = dir.join(name);
+        match OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(_) => return Ok(path),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e).with_context(|| format!("creating {}", path.display())),
+        }
     }
-    (2..=u32::MAX)
-        .map(|n| dir.join(format!("{stem}_{n}.png")))
-        .find(|p| !p.exists())
-        .unwrap_or(first)
+    anyhow::bail!("no free file name for {stem} in {}", dir.display())
 }
 
-/// Writes `img` as a PNG into `dir`, named after `t`. The file appears atomically: it is written
-/// under a temporary name in the same folder, then renamed.
+/// A temporary file in `dir` with a name no other save is using.
+fn create_temp(dir: &Path, stem: &str) -> Result<(PathBuf, File)> {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    loop {
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = dir.join(format!(".{stem}.{}-{n}.png.part", std::process::id()));
+        match OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(f) => return Ok((path, f)),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e).with_context(|| format!("creating {}", path.display())),
+        }
+    }
+}
+
+/// Writes `img` as a PNG into `dir`, named after `t`. The final name is reserved first; the image
+/// is written to a unique temporary file in the same folder and then renamed over the (empty)
+/// reservation, so the PNG appears complete. On failure both files are removed.
 pub fn save_png(img: &RgbaImage, dir: &Path, t: &jiff::civil::DateTime) -> Result<PathBuf> {
-    let path = unique_path(dir, &file_stem(t));
-    let tmp = path.with_extension("png.part");
-    img.save_with_format(&tmp, image::ImageFormat::Png)
-        .with_context(|| format!("writing {}", tmp.display()))?;
-    std::fs::rename(&tmp, &path).with_context(|| format!("renaming to {}", path.display()))?;
+    let stem = file_stem(t);
+    let path = reserve_path(dir, &stem)?;
+    let result = (|| -> Result<()> {
+        let (tmp, file) = create_temp(dir, &stem)?;
+        let written = (|| -> Result<()> {
+            let mut w = BufWriter::new(file);
+            PngEncoder::new(&mut w)
+                .write_image(
+                    img.as_raw(),
+                    img.width(),
+                    img.height(),
+                    image::ExtendedColorType::Rgba8,
+                )
+                .with_context(|| format!("encoding {}", tmp.display()))?;
+            w.into_inner()
+                .map_err(io::IntoInnerError::into_error)
+                .and_then(|f| f.sync_all())
+                .with_context(|| format!("writing {}", tmp.display()))?;
+            std::fs::rename(&tmp, &path).with_context(|| format!("renaming to {}", path.display()))
+        })();
+        if written.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        written
+    })();
+    if let Err(e) = result {
+        let _ = std::fs::remove_file(&path);
+        return Err(e);
+    }
     Ok(path)
 }
 
-/// Puts `img` on the clipboard as a bitmap.
+/// A capture waiting to be copied and saved.
+#[derive(Debug)]
+pub struct SaveJob {
+    pub image: RgbaImage,
+    pub taken: jiff::civil::DateTime,
+}
+
+/// Runs every save and clipboard copy on one worker thread, in order, so captures never race
+/// for the clipboard or a file name. `on_done` receives a one-line summary per job.
+pub fn spawn_saver(on_done: impl Fn(String) + Send + 'static) -> Sender<SaveJob> {
+    let (tx, rx) = channel::<SaveJob>();
+    std::thread::Builder::new()
+        .name("capture-saver".into())
+        .spawn(move || {
+            for job in rx {
+                on_done(process(&job));
+            }
+        })
+        .expect("spawning the capture saver thread");
+    tx
+}
+
+fn process(job: &SaveJob) -> String {
+    let img = &job.image;
+    let mut notes = Vec::new();
+    match copy_to_clipboard(img) {
+        Ok(()) => notes.push("copied".to_owned()),
+        Err(e) => tracing::error!(error = format!("{e:#}"), "clipboard failed"),
+    }
+    match library_dir().and_then(|d| save_png(img, &d, &job.taken)) {
+        Ok(p) => {
+            tracing::info!(path = %p.display(), "capture saved");
+            notes.push(format!("saved {}", p.display()));
+        }
+        Err(e) => tracing::error!(error = format!("{e:#}"), "saving failed"),
+    }
+    format!(
+        "{}×{} capture: {}",
+        img.width(),
+        img.height(),
+        if notes.is_empty() {
+            "failed; see the log".to_owned()
+        } else {
+            notes.join(", ")
+        }
+    )
+}
+
+/// `img` composited onto black, so gaps between monitors (transparent in the PNG) do not paste
+/// as garbage in apps that ignore clipboard alpha. Borrowed when the image is already opaque.
+pub fn opaque_for_clipboard(img: &RgbaImage) -> Cow<'_, RgbaImage> {
+    if img.pixels().all(|p| p.0[3] == 255) {
+        return Cow::Borrowed(img);
+    }
+    let mut out = img.clone();
+    for p in out.pixels_mut() {
+        let a = u16::from(p.0[3]);
+        for c in &mut p.0[..3] {
+            // a <= 255, so the product fits and the quotient is at most 255.
+            *c = u8::try_from(u16::from(*c) * a / 255).unwrap_or(u8::MAX);
+        }
+        p.0[3] = 255;
+    }
+    Cow::Owned(out)
+}
+
+/// Puts `img` on the clipboard as an opaque bitmap.
 pub fn copy_to_clipboard(img: &RgbaImage) -> Result<()> {
+    let img = opaque_for_clipboard(img);
     let mut cb = arboard::Clipboard::new().context("opening the clipboard")?;
     cb.set_image(arboard::ImageData {
         width: img.width() as usize,
         height: img.height() as usize,
-        bytes: std::borrow::Cow::Borrowed(img.as_raw()),
+        bytes: Cow::Borrowed(img.as_raw()),
     })
     .context("copying the image to the clipboard")
 }
@@ -118,10 +239,46 @@ mod tests {
         assert_eq!(c.file_name().unwrap(), "2026-03-07_09-05-02_3.png");
         let back = image::open(&a).unwrap().to_rgba8();
         assert_eq!(back, img);
-        let leftovers = std::fs::read_dir(&dir.0)
-            .unwrap()
-            .filter(|e| e.as_ref().unwrap().path().extension().unwrap() == "part")
-            .count();
-        assert_eq!(leftovers, 0);
+        assert_eq!(
+            std::fs::read_dir(&dir.0).unwrap().count(),
+            3,
+            "no temp files left"
+        );
+    }
+
+    #[test]
+    fn concurrent_saves_in_the_same_second_get_distinct_names() {
+        let dir = TempDir::new("race");
+        let img = RgbaImage::from_pixel(64, 64, image::Rgba([9, 8, 7, 255]));
+        let paths: Vec<PathBuf> = std::thread::scope(|s| {
+            let handles: Vec<_> = (0..8)
+                .map(|_| s.spawn(|| save_png(&img, &dir.0, &t()).unwrap()))
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        let unique: std::collections::HashSet<_> = paths.iter().collect();
+        assert_eq!(unique.len(), 8);
+        for p in &paths {
+            assert_eq!(image::open(p).unwrap().to_rgba8(), img);
+        }
+        assert_eq!(std::fs::read_dir(&dir.0).unwrap().count(), 8);
+    }
+
+    #[test]
+    fn clipboard_copy_fills_gaps_with_black() {
+        let mut img = RgbaImage::from_pixel(2, 1, image::Rgba([200, 100, 50, 255]));
+        assert!(matches!(opaque_for_clipboard(&img), Cow::Borrowed(_)));
+        img.put_pixel(1, 0, image::Rgba([0, 0, 0, 0]));
+        let out = opaque_for_clipboard(&img);
+        assert_eq!(out.get_pixel(0, 0).0, [200, 100, 50, 255]);
+        assert_eq!(out.get_pixel(1, 0).0, [0, 0, 0, 255]);
+    }
+
+    #[test]
+    fn failed_save_leaves_nothing_behind() {
+        let dir = TempDir::new("fail");
+        // A zero-sized image cannot be encoded as PNG.
+        assert!(save_png(&RgbaImage::new(0, 0), &dir.0, &t()).is_err());
+        assert_eq!(std::fs::read_dir(&dir.0).unwrap().count(), 0);
     }
 }

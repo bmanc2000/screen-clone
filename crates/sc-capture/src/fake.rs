@@ -9,6 +9,8 @@ use crate::{CaptureBackend, CaptureError, MonitorFrame, MonitorInfo, WindowInfo}
 #[derive(Debug, Clone, Default)]
 pub struct FakeBackend {
     frames: Vec<MonitorFrame>,
+    /// Monitors that fail to capture, appended after the working ones.
+    failing: usize,
     windows: Vec<WindowInfo>,
     cursor: Option<PxPoint>,
 }
@@ -39,6 +41,13 @@ impl FakeBackend {
             },
             image,
         });
+        self
+    }
+
+    /// Adds a monitor whose capture fails.
+    #[must_use]
+    pub fn with_failing_monitor(mut self) -> Self {
+        self.failing += 1;
         self
     }
 
@@ -78,8 +87,16 @@ impl CaptureBackend for FakeBackend {
         Ok(self.frames.iter().map(|f| f.monitor.clone()).collect())
     }
 
-    fn capture_monitors(&self) -> Result<Vec<MonitorFrame>, CaptureError> {
-        Ok(self.frames.clone())
+    fn capture_monitors(&self) -> Result<Vec<Result<MonitorFrame, CaptureError>>, CaptureError> {
+        let failures =
+            (0..self.failing).map(|i| Err(CaptureError::Backend(format!("fake failure {i}"))));
+        Ok(self
+            .frames
+            .iter()
+            .cloned()
+            .map(Ok)
+            .chain(failures)
+            .collect())
     }
 
     fn windows(&self) -> Result<Vec<WindowInfo>, CaptureError> {
@@ -114,6 +131,25 @@ mod tests {
             b.snapshot(),
             Err(CaptureError::SizeMismatch { .. })
         ));
+    }
+
+    #[test]
+    fn failing_monitors_are_skipped_when_another_works() {
+        let b = FakeBackend::new()
+            .with_monitor_image(PxRect::new(-4, 0, 4, 4), 1.0, RgbaImage::new(1, 1))
+            .with_monitor(PxRect::new(0, 0, 4, 4), 1.0, [5, 5, 5, 255])
+            .with_failing_monitor();
+        let s = b.snapshot().unwrap();
+        assert_eq!(s.frames().len(), 1);
+        assert_eq!(s.desktop(), PxRect::new(0, 0, 4, 4));
+    }
+
+    #[test]
+    fn all_monitors_failing_reports_the_first_error() {
+        let b = FakeBackend::new()
+            .with_failing_monitor()
+            .with_failing_monitor();
+        assert!(matches!(b.snapshot(), Err(CaptureError::Backend(m)) if m == "fake failure 0"));
     }
 
     #[test]

@@ -19,7 +19,13 @@ pub use geometry::{MonitorMapping, PxPoint, PxRect};
 pub use image::RgbaImage;
 pub use snapshot::Snapshot;
 #[cfg(windows)]
-pub use windows::WindowsBackend;
+pub use windows::{WindowsBackend, bring_to_front};
+
+/// Off Windows there is no foreground lock to work around.
+#[cfg(not(windows))]
+pub fn bring_to_front(_window_title: &str) -> bool {
+    false
+}
 
 /// A display attached to the desktop.
 #[derive(Debug, Clone, PartialEq)]
@@ -88,8 +94,9 @@ pub trait CaptureBackend {
     /// Monitors with their position, size, scale and name.
     fn monitors(&self) -> Result<Vec<MonitorInfo>, CaptureError>;
 
-    /// Grabs every monitor.
-    fn capture_monitors(&self) -> Result<Vec<MonitorFrame>, CaptureError>;
+    /// Grabs every monitor. The outer error means the monitors could not be listed; each inner
+    /// result is one monitor, so one failing display does not lose the others.
+    fn capture_monitors(&self) -> Result<Vec<Result<MonitorFrame, CaptureError>>, CaptureError>;
 
     /// Visible, non-minimised top-level windows of other processes, front-most first.
     fn windows(&self) -> Result<Vec<WindowInfo>, CaptureError>;
@@ -98,25 +105,41 @@ pub trait CaptureBackend {
     fn cursor_position(&self) -> Result<Option<PxPoint>, CaptureError>;
 
     /// Freezes the desktop: monitors first (so menus and tooltips survive), then windows and cursor.
-    /// Window or cursor failures are logged and leave those parts empty rather than failing.
+    /// A monitor that fails, or returns an image of the wrong size, is logged and left out; the
+    /// snapshot fails only when no monitor succeeds. Window or cursor failures are logged and leave
+    /// those parts empty.
     fn snapshot(&self) -> Result<Snapshot, CaptureError> {
-        let frames = self.capture_monitors()?;
-        if frames.is_empty() {
-            return Err(CaptureError::NoMonitors);
-        }
-        for f in &frames {
-            let want = f.monitor.rect;
-            if f.image.width() != want.width || f.image.height() != want.height {
-                return Err(CaptureError::SizeMismatch {
-                    name: f.monitor.name.clone(),
-                    got_w: f.image.width(),
-                    got_h: f.image.height(),
-                    want_w: want.width,
-                    want_h: want.height,
-                });
+        let started = std::time::Instant::now();
+        let mut first_error = None;
+        let mut frames = Vec::new();
+        for result in self.capture_monitors()? {
+            let checked = result.and_then(|f| {
+                let want = f.monitor.rect;
+                if f.image.width() == want.width && f.image.height() == want.height {
+                    Ok(f)
+                } else {
+                    Err(CaptureError::SizeMismatch {
+                        name: f.monitor.name.clone(),
+                        got_w: f.image.width(),
+                        got_h: f.image.height(),
+                        want_w: want.width,
+                        want_h: want.height,
+                    })
+                }
+            });
+            match checked {
+                Ok(f) => frames.push(f),
+                Err(e) => {
+                    tracing::warn!(error = %e, "skipping a monitor that could not be captured");
+                    first_error.get_or_insert(e);
+                }
             }
         }
+        if frames.is_empty() {
+            return Err(first_error.unwrap_or(CaptureError::NoMonitors));
+        }
         let taken_at = SystemTime::now();
+        let pixels_ms = started.elapsed().as_millis();
         let windows = self.windows().unwrap_or_else(|e| {
             tracing::warn!(error = %e, "listing windows failed");
             Vec::new()
@@ -125,6 +148,11 @@ pub trait CaptureBackend {
             tracing::warn!(error = %e, "reading the cursor position failed");
             None
         });
+        tracing::debug!(
+            pixels_ms,
+            total_ms = started.elapsed().as_millis(),
+            "snapshot timings"
+        );
         Ok(Snapshot::new(frames, windows, cursor, taken_at))
     }
 }

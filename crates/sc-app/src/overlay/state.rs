@@ -208,7 +208,7 @@ impl OverlayState {
     pub fn current_rect(&self) -> Option<PxRect> {
         match (self.drag, self.pointer) {
             (Drag::Creating { anchor, .. }, Some(p)) if self.is_drag(anchor, p) => {
-                Some(PxRect::from_corners(anchor, self.clamp(p)).clamp_to(&self.desktop))
+                Some(self.span(anchor, p))
             }
             (Drag::Moving { origin, grab }, Some(p)) => Some(self.moved(origin, grab, p)),
             (
@@ -289,7 +289,16 @@ impl OverlayState {
             return;
         }
         self.pointer = Some(p);
-        self.drag = if let Some(handle) = self.handle_at(p, grab_radius) {
+        // In a selection too small to fit handles without them covering it, a press inside moves
+        // it; otherwise handles win over moving.
+        let inside = self.selection.filter(|s| s.contains(p));
+        let small = inside.is_some_and(|s| s.width.min(s.height) <= grab_radius.saturating_mul(4));
+        self.drag = if let Some(sel) = inside.filter(|_| small) {
+            Drag::Moving {
+                origin: sel,
+                grab: p,
+            }
+        } else if let Some(handle) = self.handle_at(p, grab_radius) {
             Drag::Resizing {
                 handle,
                 origin: self.selection.unwrap_or_default(),
@@ -322,7 +331,7 @@ impl OverlayState {
                 had_selection,
             } => {
                 if self.tool == Tool::Region && self.is_drag(anchor, p) {
-                    let r = PxRect::from_corners(anchor, self.clamp(p)).clamp_to(&self.desktop);
+                    let r = self.span(anchor, p);
                     self.selection = (!r.is_empty()).then_some(r);
                 } else if had_selection {
                     self.selection = None;
@@ -414,12 +423,20 @@ impl OverlayState {
         }
     }
 
-    /// Pointer positions may run one pixel past the last column (the exclusive edge), so clamp
-    /// to the desktop's edges rather than its pixels.
+    /// The pointer pixel, clamped to the desktop's pixels.
     fn clamp(&self, p: PxPoint) -> PxPoint {
-        PxPoint::new(
-            p.x.clamp(self.desktop.x, self.desktop.right()),
-            p.y.clamp(self.desktop.y, self.desktop.bottom()),
+        clamp_point(p, &self.desktop)
+    }
+
+    /// The region a drag from pixel `anchor` to pixel `p` selects. Both end pixels are included,
+    /// whichever way the drag goes, so corner-to-corner covers the whole desktop.
+    fn span(&self, anchor: PxPoint, p: PxPoint) -> PxRect {
+        let (a, b) = (self.clamp(anchor), self.clamp(p));
+        PxRect::from_edges(
+            a.x.min(b.x),
+            a.y.min(b.y),
+            a.x.max(b.x) + 1,
+            a.y.max(b.y) + 1,
         )
     }
 
@@ -482,9 +499,10 @@ mod tests {
         s.pointer_released(PxPoint::new(to.0, to.1));
     }
 
+    /// A state with the selection `from..to` (`to` exclusive), made by dragging to the last pixel.
     fn selected(from: (i32, i32), to: (i32, i32)) -> OverlayState {
         let mut s = state();
-        drag(&mut s, from, to);
+        drag(&mut s, from, (to.0 - 1, to.1 - 1));
         s
     }
 
@@ -493,17 +511,45 @@ mod tests {
         let mut s = state();
         s.pointer_pressed(PxPoint::new(80, 60), R);
         s.pointer_moved(PxPoint::new(30, 40));
-        assert_eq!(s.current_rect(), Some(PxRect::new(30, 40, 50, 20)));
+        assert_eq!(s.current_rect(), Some(PxRect::new(30, 40, 51, 21)));
         assert_eq!(s.selection(), None, "not committed until release");
         s.pointer_released(PxPoint::new(30, 40));
-        assert_eq!(s.selection(), Some(PxRect::new(30, 40, 50, 20)));
+        assert_eq!(s.selection(), Some(PxRect::new(30, 40, 51, 21)));
         assert_eq!(s.outcome(), None);
     }
 
     #[test]
     fn drag_across_monitors_and_off_the_desktop_is_clamped() {
-        let s = selected((50, 50), (500, -40));
-        assert_eq!(s.selection(), Some(PxRect::new(50, 0, 150, 50)));
+        let mut s = state();
+        drag(&mut s, (50, 50), (500, -40));
+        assert_eq!(s.selection(), Some(PxRect::new(50, 0, 150, 51)));
+    }
+
+    #[test]
+    fn corner_to_corner_drag_covers_every_pixel_in_both_directions() {
+        let mut s = state();
+        drag(&mut s, (0, 0), (199, 99));
+        assert_eq!(s.selection(), Some(PxRect::new(0, 0, 200, 100)));
+        let mut s = state();
+        drag(&mut s, (199, 99), (0, 0));
+        assert_eq!(s.selection(), Some(PxRect::new(0, 0, 200, 100)));
+    }
+
+    #[test]
+    fn reverse_drag_keeps_the_anchor_pixel() {
+        let mut s = state();
+        drag(&mut s, (50, 50), (40, 45));
+        assert_eq!(s.selection(), Some(PxRect::new(40, 45, 11, 6)));
+        let mut s = state();
+        drag(&mut s, (40, 45), (50, 50));
+        assert_eq!(s.selection(), Some(PxRect::new(40, 45, 11, 6)));
+    }
+
+    #[test]
+    fn small_selection_moves_instead_of_resizing() {
+        let mut s = selected((10, 10), (16, 16)); // 6x6, smaller than 4 x grab radius
+        drag(&mut s, (15, 15), (25, 25)); // near the SE handle but inside
+        assert_eq!(s.selection(), Some(PxRect::new(20, 20, 6, 6)));
     }
 
     #[test]

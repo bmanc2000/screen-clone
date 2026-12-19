@@ -35,8 +35,8 @@ mod tests {
         let snap = snapshot();
         let mut overlay = OverlayState::from_snapshot(&snap);
         overlay.pointer_pressed(PxPoint::new(30, 10), 4);
-        overlay.pointer_moved(PxPoint::new(50, 20));
-        overlay.pointer_released(PxPoint::new(50, 20));
+        overlay.pointer_moved(PxPoint::new(49, 19));
+        overlay.pointer_released(PxPoint::new(49, 19));
         overlay.key(Key::Enter, false);
         let Some(Outcome::Accept(rect)) = overlay.outcome() else {
             panic!("expected an accepted region, got {:?}", overlay.outcome());

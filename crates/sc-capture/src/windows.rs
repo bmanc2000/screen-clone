@@ -1,7 +1,8 @@
 //! The Windows backend: monitors and windows through `xcap`, the cursor through `GetCursorPos`.
 //!
-//! The app must be per-monitor DPI aware (winit sets this at start-up) so every coordinate here
-//! is in physical pixels.
+//! The calling thread must be per-monitor DPI aware, or `GetCursorPos` and window bounds come
+//! back in scaled (logical) units on high-DPI monitors. winit makes the process per-monitor aware
+//! at start-up; [`WindowsBackend::new`] logs a warning if the calling thread is not.
 
 use crate::geometry::{PxPoint, PxRect};
 use crate::{CaptureBackend, CaptureError, MonitorFrame, MonitorInfo, WindowInfo};
@@ -11,7 +12,13 @@ use crate::{CaptureBackend, CaptureError, MonitorFrame, MonitorInfo, WindowInfo}
 pub struct WindowsBackend;
 
 impl WindowsBackend {
+    /// Creates the backend, warning if the calling thread is not per-monitor DPI aware.
     pub fn new() -> Self {
+        if !ffi::is_per_monitor_dpi_aware() {
+            tracing::warn!(
+                "thread is not per-monitor DPI aware; capture coordinates will be wrong on scaled monitors"
+            );
+        }
         Self
     }
 }
@@ -44,9 +51,9 @@ impl CaptureBackend for WindowsBackend {
             .collect()
     }
 
-    fn capture_monitors(&self) -> Result<Vec<MonitorFrame>, CaptureError> {
+    fn capture_monitors(&self) -> Result<Vec<Result<MonitorFrame, CaptureError>>, CaptureError> {
         // xcap's monitor handles are not `Send`, so monitors are grabbed one after another.
-        xcap::Monitor::all()
+        Ok(xcap::Monitor::all()
             .map_err(err)?
             .iter()
             .map(|m| {
@@ -54,7 +61,7 @@ impl CaptureBackend for WindowsBackend {
                 let image = m.capture_image().map_err(err)?;
                 Ok(MonitorFrame { monitor, image })
             })
-            .collect()
+            .collect())
     }
 
     fn windows(&self) -> Result<Vec<WindowInfo>, CaptureError> {
@@ -96,19 +103,85 @@ impl CaptureBackend for WindowsBackend {
     }
 }
 
+/// Brings this process's top-level window titled `window_title` to the foreground, working around
+/// the foreground lock that applies when the app is not the one the user last interacted with
+/// (for example after a delayed capture). Returns whether Windows accepted the request.
+pub fn bring_to_front(window_title: &str) -> bool {
+    ffi::bring_to_front(window_title)
+}
+
 #[allow(unsafe_code)]
 mod ffi {
+    use std::ptr;
+
     use windows_sys::Win32::Foundation::POINT;
-    use windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos;
+    use windows_sys::Win32::System::Threading::{
+        AttachThreadInput, GetCurrentProcessId, GetCurrentThreadId,
+    };
+    use windows_sys::Win32::UI::HiDpi::{
+        DPI_AWARENESS_PER_MONITOR_AWARE, GetAwarenessFromDpiAwarenessContext,
+        GetThreadDpiAwarenessContext,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        BringWindowToTop, FindWindowW, GetCursorPos, GetForegroundWindow, GetWindowThreadProcessId,
+        SetForegroundWindow,
+    };
 
     use crate::geometry::PxPoint;
 
-    /// The cursor position in physical virtual-desktop pixels (the process is DPI aware).
+    /// The cursor position in physical virtual-desktop pixels. Requires per-monitor DPI awareness
+    /// (see the module docs); otherwise Windows returns scaled coordinates.
     pub(super) fn cursor_position() -> Option<PxPoint> {
         let mut p = POINT { x: 0, y: 0 };
         // SAFETY: `p` is a valid, writable POINT for the duration of the call.
         let ok = unsafe { GetCursorPos(&raw mut p) };
         (ok != 0).then_some(PxPoint::new(p.x, p.y))
+    }
+
+    /// True when the calling thread is per-monitor DPI aware (v1 or v2).
+    pub(super) fn is_per_monitor_dpi_aware() -> bool {
+        // SAFETY: both calls take and return plain values; the context is a pseudo-handle that
+        // needs no release.
+        let awareness =
+            unsafe { GetAwarenessFromDpiAwarenessContext(GetThreadDpiAwarenessContext()) };
+        awareness == DPI_AWARENESS_PER_MONITOR_AWARE
+    }
+
+    pub(super) fn bring_to_front(title: &str) -> bool {
+        let wide: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+        // SAFETY: `wide` is a NUL-terminated UTF-16 string that outlives the call; a null class
+        // name matches any class.
+        let hwnd = unsafe { FindWindowW(ptr::null(), wide.as_ptr()) };
+        if hwnd.is_null() {
+            return false;
+        }
+        let mut pid = 0u32;
+        // SAFETY: `hwnd` came from FindWindowW (a stale handle only makes the call fail) and
+        // `pid` is a valid, writable u32.
+        unsafe { GetWindowThreadProcessId(hwnd, &raw mut pid) };
+        // SAFETY: no arguments.
+        if pid != unsafe { GetCurrentProcessId() } {
+            return false; // Someone else's window with the same title: leave it alone.
+        }
+        // SAFETY: plain calls on window handles and thread ids; a null or stale handle makes
+        // them fail harmlessly. Input queues are detached again before returning.
+        unsafe {
+            let fg = GetForegroundWindow();
+            let fg_thread = if fg.is_null() {
+                0
+            } else {
+                GetWindowThreadProcessId(fg, ptr::null_mut())
+            };
+            let me = GetCurrentThreadId();
+            let attached =
+                fg_thread != 0 && fg_thread != me && AttachThreadInput(me, fg_thread, 1) != 0;
+            BringWindowToTop(hwnd);
+            let ok = SetForegroundWindow(hwnd) != 0;
+            if attached {
+                AttachThreadInput(me, fg_thread, 0);
+            }
+            ok
+        }
     }
 }
 

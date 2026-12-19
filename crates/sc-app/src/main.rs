@@ -74,6 +74,8 @@ struct App {
     _hotkeys: GlobalHotKeyManager,
     _tray: TrayIcon,
     quit_id: tray_icon::menu::MenuId,
+    /// Tray item that cancels a pending delayed capture; enabled only while one is pending.
+    cancel_delay_item: MenuItem,
     hotkey_events: Receiver<GlobalHotKeyEvent>,
     menu_events: Receiver<MenuEvent>,
     registered: Vec<(Action, Result<(), String>)>,
@@ -87,11 +89,10 @@ struct App {
     tool: Tool,
     include_cursor: bool,
     last_region: Option<PxRect>,
-    /// Results of background save/copy jobs.
-    saved_tx: Sender<String>,
+    /// The single worker that copies and saves captures, and its one-line results.
+    saver: Sender<output::SaveJob>,
     saved_rx: Receiver<String>,
     status: Option<String>,
-    ctx: egui::Context,
 }
 
 impl std::fmt::Debug for App {
@@ -133,9 +134,12 @@ impl App {
             })
             .collect();
 
+        let cancel_delay_item = MenuItem::new("Cancel delayed capture", false, None);
         let quit = MenuItem::new("Quit Screen Clone", true, None);
         let menu = Menu::new();
-        menu.append(&quit).context("building the tray menu")?;
+        menu.append(&cancel_delay_item)
+            .and_then(|()| menu.append(&quit))
+            .context("building the tray menu")?;
         let tray = TrayIconBuilder::new()
             .with_tooltip("Screen Clone")
             .with_icon(tray_icon_image()?)
@@ -144,10 +148,16 @@ impl App {
             .context("creating the tray icon")?;
 
         let (saved_tx, saved_rx) = channel();
+        let wake = ctx.clone();
+        let saver = output::spawn_saver(move |msg| {
+            let _ = saved_tx.send(msg);
+            wake.request_repaint();
+        });
         Ok(Self {
             _hotkeys: manager,
             _tray: tray,
             quit_id: quit.id().clone(),
+            cancel_delay_item,
             hotkey_events,
             menu_events,
             registered,
@@ -158,10 +168,9 @@ impl App {
             tool: Tool::default(),
             include_cursor: false,
             last_region: None,
-            saved_tx,
+            saver,
             saved_rx,
             status: None,
-            ctx: ctx.clone(),
         })
     }
 
@@ -217,6 +226,7 @@ impl App {
 
     fn open_overlay(&mut self) {
         self.delayed_capture = None;
+        self.cancel_delay_item.set_enabled(false);
         if let Some(s) = self.snapshot() {
             self.session += 1;
             self.overlay = Some(Overlay::new(
@@ -236,34 +246,22 @@ impl App {
         };
         self.last_region = Some(rect);
         let taken = output::local_time(snapshot.taken_at());
-        let tx = self.saved_tx.clone();
-        let wake = self.ctx.clone();
-        std::thread::spawn(move || {
-            let mut notes = Vec::new();
-            match output::copy_to_clipboard(&img) {
-                Ok(()) => notes.push("copied".to_owned()),
-                Err(e) => tracing::error!(error = format!("{e:#}"), "clipboard failed"),
-            }
-            match output::library_dir().and_then(|d| output::save_png(&img, &d, &taken)) {
-                Ok(p) => {
-                    tracing::info!(path = %p.display(), "capture saved");
-                    notes.push(format!("saved {}", p.display()));
-                }
-                Err(e) => tracing::error!(error = format!("{e:#}"), "saving failed"),
-            }
-            let msg = format!(
-                "{}×{} capture: {}",
-                img.width(),
-                img.height(),
-                if notes.is_empty() {
-                    "failed; see the log".to_owned()
-                } else {
-                    notes.join(", ")
-                }
-            );
-            let _ = tx.send(msg);
-            wake.request_repaint();
-        });
+        if self
+            .saver
+            .send(output::SaveJob { image: img, taken })
+            .is_err()
+        {
+            tracing::error!("the capture saver thread has stopped");
+            self.status = Some("Saving is unavailable; see the log".into());
+        }
+    }
+
+    fn cancel_delayed_capture(&mut self) {
+        if self.delayed_capture.take().is_some() {
+            tracing::info!("delayed capture cancelled");
+            self.status = Some("Delayed capture cancelled".into());
+        }
+        self.cancel_delay_item.set_enabled(false);
     }
 
     fn poll_overlay(&mut self, ctx: &egui::Context) {
@@ -279,6 +277,7 @@ impl App {
             Outcome::Retake { delay } => {
                 tracing::info!(secs = delay.as_secs(), "delayed capture");
                 self.delayed_capture = Some(Instant::now() + delay);
+                self.cancel_delay_item.set_enabled(true);
                 ctx.request_repaint_after(delay);
             }
         }
@@ -297,6 +296,8 @@ impl eframe::App for App {
         while let Ok(event) = self.menu_events.try_recv() {
             if event.id == self.quit_id {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            } else if event.id == *self.cancel_delay_item.id() {
+                self.cancel_delayed_capture();
             }
         }
         while let Ok(msg) = self.saved_rx.try_recv() {
@@ -305,6 +306,7 @@ impl eframe::App for App {
         if let Some(at) = self.delayed_capture {
             let now = Instant::now();
             if now >= at {
+                self.cancel_delay_item.set_enabled(false);
                 self.open_overlay();
             } else {
                 ctx.request_repaint_after(at - now);
@@ -314,6 +316,7 @@ impl eframe::App for App {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let mut cancel_delay = false;
         egui::CentralPanel::default().show(ui, |ui| {
             ui.heading("Screen Clone is running");
             ui.label("Hotkeys:");
@@ -326,7 +329,10 @@ impl eframe::App for App {
             }
             if let Some(at) = self.delayed_capture {
                 let left = at.saturating_duration_since(Instant::now());
-                ui.label(format!("Capturing in {:.0} s…", left.as_secs_f32().ceil()));
+                ui.horizontal(|ui| {
+                    ui.label(format!("Capturing in {:.0} s…", left.as_secs_f32().ceil()));
+                    cancel_delay = ui.button("Cancel").clicked();
+                });
                 ui.ctx().request_repaint_after(Duration::from_millis(250));
             }
             if let Some(s) = &self.status {
@@ -334,6 +340,9 @@ impl eframe::App for App {
                 ui.label(s);
             }
         });
+        if cancel_delay {
+            self.cancel_delayed_capture();
+        }
         if let Some(overlay) = &mut self.overlay {
             overlay.show(ui.ctx());
         }

@@ -137,6 +137,14 @@ impl PxRect {
         })
     }
 
+    /// True when every edge is within `tolerance` pixels of `other`'s.
+    pub fn approx_eq(&self, other: &PxRect, tolerance: u32) -> bool {
+        self.x.abs_diff(other.x) <= tolerance
+            && self.y.abs_diff(other.y) <= tolerance
+            && self.right().abs_diff(other.right()) <= tolerance
+            && self.bottom().abs_diff(other.bottom()) <= tolerance
+    }
+
     /// Centre pixel (rounded towards the top-left).
     pub fn center(&self) -> PxPoint {
         PxPoint::new(
@@ -253,6 +261,14 @@ mod tests {
         assert_eq!(r.shift_inside(&desk), PxRect::new(-1920, 0, 100, 50));
         let huge = PxRect::new(-5000, -5000, 10_000, 10_000);
         assert_eq!(huge.shift_inside(&desk), desk);
+    }
+
+    #[test]
+    fn approx_eq_allows_rounding() {
+        let a = PxRect::new(-2560, 0, 2560, 1440);
+        assert!(a.approx_eq(&PxRect::new(-2559, 1, 2559, 1440), 1));
+        assert!(!a.approx_eq(&PxRect::new(0, 0, 2560, 1440), 1));
+        assert!(!a.approx_eq(&PxRect::new(-2560, 0, 2563, 1440), 1));
     }
 
     #[test]
