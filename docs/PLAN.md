@@ -11,8 +11,8 @@ coordinator updates [ARCHITECTURE.md](ARCHITECTURE.md) and the status table belo
 | Milestone | State | Done when |
 | --- | --- | --- |
 | M0 Skeleton | Done | `task test` and `task lint` pass locally and in CI |
-| M1 Capture | In progress | A hotkey capture lands on the clipboard and in the library in under 1 s |
-| M2 Editor core | Not started | A capture can be annotated and exported |
+| M1 Capture | Done (manual multi-monitor checks pending) | A hotkey capture lands on the clipboard and in the library in under 1 s |
+| M2 Editor core | In progress | A capture can be annotated and exported |
 | M3 `.scln` and library | Not started | Reopening a capture restores every annotation as editable |
 | M4 Full toolset | Not started | Every tool works in both themes |
 | M5 Polish | Not started | Snagit can be uninstalled |
@@ -63,9 +63,11 @@ Notes:
 - [x] Copy to clipboard and save PNG to the library folder
 - [x] Hotkeys: capture, repeat last region, active window, open library (library only logs until M4)
 - [x] Tests: fake backend selection maths, DPI scaling, region clamping; Windows smoke test
-- [ ] Independent code review; findings addressed
+- [x] Independent code review; findings addressed
 
 Notes:
+
+- 2026-12-19 (coordinator): two independent reviews. First found 3 bugs (racing saves, drags missing the last pixel, uncancellable delay) and 6 risks; second review of the fixes found monitor-slot misalignment after a skipped monitor, zoom-affected DPI check and locked-placeholder renames. All fixed; CI green on PR #1 (cached build 5 min vs 13 min cold). The manual checklist below still needs a person with a multi-monitor setup.
 
 - 2026-12-19: All capture maths is in physical virtual-desktop pixels (`sc_capture::PxRect`,
   right/bottom exclusive). `MonitorMapping` converts overlay points to pixels using the overlay
