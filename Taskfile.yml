@@ -50,6 +50,12 @@ tasks:
       NEXTEST:
         sh: cargo nextest --version >/dev/null 2>&1 && echo yes || true
 
+  golden:update:
+    desc: Re-record sc-render's golden images (review the diff before committing)
+    env:
+      SC_UPDATE_GOLDEN: "1"
+    cmds: [cargo test -p sc-render --test golden]
+
   deny:
     desc: Check advisories, licences and duplicate dependencies
     cmds: [cargo deny check]

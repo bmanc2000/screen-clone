@@ -12,8 +12,8 @@ coordinator updates [ARCHITECTURE.md](ARCHITECTURE.md) and the status table belo
 | --- | --- | --- |
 | M0 Skeleton | Done | `task test` and `task lint` pass locally and in CI |
 | M1 Capture | Done (manual multi-monitor checks pending) | A hotkey capture lands on the clipboard and in the library in under 1 s |
-| M2 Editor core | In progress | A capture can be annotated and exported |
-| M3 `.scln` and library | Not started | Reopening a capture restores every annotation as editable |
+| M2 Editor core | Done | A capture can be annotated and exported |
+| M3 `.scln` and library | In progress | Reopening a capture restores every annotation as editable |
 | M4 Full toolset | Not started | Every tool works in both themes |
 | M5 Polish | Not started | Snagit can be uninstalled |
 
@@ -149,19 +149,148 @@ Manual test checklist (run before closing M1; none of these can run in CI):
 
 ## M2 Editor core
 
-- [ ] `Command` trait, undo/redo stack, property test for edit-then-undo
-- [ ] `sc-render`: draw base image, crop, arrow, shape, text; export PNG/JPEG/WebP/BMP
-- [ ] Golden-image test harness (`task golden:update`)
-- [ ] Editor window layout: tool rail, canvas, properties panel, filmstrip placeholder
-- [ ] Canvas: zoom, pan, fit; hit-testing, selection, move, resize handles
-- [ ] Tools: select, arrow, shape, text, crop
-- [ ] Properties panel bound to the selection's style
-- [ ] Theme: dark and light from the design tokens, follow Windows
-- [ ] Copy, Save as, Quick export
-- [ ] `egui_kittest` tests for tool switching and undo
-- [ ] Independent code review; findings addressed
+- [x] `Command` trait, undo/redo stack, property test for edit-then-undo
+- [x] `sc-render`: draw base image, crop, arrow, shape, text; export PNG/JPEG/WebP/BMP
+- [x] Golden-image test harness (`task golden:update`)
+- [x] Editor window layout: tool rail, canvas, properties panel, filmstrip placeholder
+- [x] Canvas: zoom, pan, fit; hit-testing, selection, move, resize handles
+- [x] Tools: select, arrow, shape, text, crop
+- [x] Properties panel bound to the selection's style
+- [x] Theme: dark and light from the design tokens, follow Windows
+- [x] Copy, Save as, Quick export
+- [x] `egui_kittest` tests for tool switching and undo
+- [x] Independent code review; findings addressed
 
 Notes:
+
+- 2026-12-19 (coordinator): two independent reviews. First: 9 findings (HiDPI zoom, silent loss of edits on new capture, text clipping, 4K redraw cost, highlight blending, crop snapping, edit-box font, capture race, font licence). Second, on the fixes: 7 more (uncommitted text, same-second names, failed auto-export, permanent capture exclusion, per-frame font copies, tile stretch, cache key). All fixed; CI green on PR #2.
+
+- 2026-12-19 (branch `m2-editor`): editor core built.
+  - `sc-core::command`: `Command` is an enum (insert, remove, move, resize, restyle, replace,
+    reorder, crop, batch). `apply` returns the exact inverse; inverses restore whole objects,
+    so undo is exact with float geometry. `History` caps undo at 500 steps;
+    `apply_merging` folds a drag or slider gesture (and a just-drawn object's insert) into one
+    step until `seal()`. Proptest: random command sequences, with and without merging, undo
+    back to the original and redo forward to the edited document; failed commands change
+    nothing.
+  - `sc-render`: tiny-skia renderer for arrows (straight and quadratic, heads at either end,
+    dot caps, white outline under the stroke), lines, rectangles, rounded rectangles, ellipses
+    (stroke, fill, opacity via an offscreen layer, simple offset shadow), text, highlight
+    (multiply), pen strokes and crop. Callout, step, blur, spotlight, magnify and image draw a
+    dashed placeholder box until M4. Text uses `ab_glyph` outlines filled by tiny-skia, greedy
+    word wrap and kerning (no complex shaping, no font fallback chain beyond one bundled font):
+    common Windows families (Segoe UI, Arial, Calibri, Consolas…) load from `%WINDIR%\Fonts`,
+    anything else falls back to the bundled Ubuntu Light; bold without a bold file is faked with
+    a thin stroke. Export: PNG, JPEG (q90, over white), lossless WebP, BMP (over white).
+  - Golden images in `crates/sc-render/tests/golden/` (arrows, shapes, text, crop/highlight/
+    placeholders) use only the bundled font; tolerance is 3 per channel on up to 0.1 % of
+    pixels; a failing test writes the actual image to the cargo target tmp dir.
+    `task golden:update` re-records them.
+  - Editor (`sc-app/src/editor`): the main window is now the editor (top bar, 56 px tool rail,
+    canvas, 280 px properties panel, 96 px filmstrip placeholder), with an empty state listing
+    the hotkeys. Captures still save a PNG to the library and copy to the clipboard (M1
+    behaviour), then open in the editor. Closing the window hides it; the tray has "Show
+    editor" and Quit. "New capture" hides the editor for 250 ms before freezing the screen so it
+    is not in the capture, and shows it again if the capture is cancelled.
+    `screen-clone --open <image>` opens a file directly (for manual testing).
+  - Canvas: fit (default, never above 100 %), Ctrl+wheel zoom around the pointer, Ctrl+0 fit,
+    Ctrl+1 100 %, zoom menu; pan with the wheel, Space+drag or middle-drag. Annotations are
+    rendered by `sc-render` into a texture covering only their bounds, re-rendered when the
+    document revision changes, so the canvas matches the export. Hit-testing follows the stroke
+    for arrows and lines and the bounds for everything else; eight box handles, or start/end/
+    bend handles for arrows (dragging the bend handle curves the arrow through the pointer).
+    Tools: select (V), arrow (A), shape (R), text (T, inline edit; double-click text to edit),
+    crop (X; drag, Enter applies, Esc resets the draft). Delete, arrow-key nudge (Shift ×10),
+    Ctrl+Z, Ctrl+Y / Ctrl+Shift+Z.
+  - Properties panel: presets, colour swatches, fill (shapes, text), width/size and opacity
+    sliders, line straight/curved and heads (arrows), shape kind, outline and shadow toggles,
+    and a layers list with visibility toggles. Edits restyle the selection and become the
+    tool's default; with nothing selected they set the tool's default.
+  - Theme: dark and light `egui::Visuals` from the design tokens (`sc-app/src/theme.rs`);
+    follows Windows by default; the top-bar button cycles follow-Windows → dark → light.
+  - Output: Copy (Ctrl+C), Save as (Ctrl+Shift+S; native `rfd` dialog on its own thread; PNG,
+    JPEG, WebP, BMP by extension, written to a temp file then renamed over the target) and
+    Export (Ctrl+E; `<capture>_edited.png` in the library folder). Rendering, encoding and disk
+    writes all run on the existing output worker thread.
+  - Tests: 10 command/history tests + a proptest; 12 renderer unit tests and 4 golden tests;
+    editor state, view and theme unit tests; 6 `egui_kittest` UI tests (tool keys, tool rail
+    button, drawing an arrow by dragging then Ctrl+Z / Ctrl+Y / Undo button, Delete, theme
+    button, export shortcuts). An `#[ignore]`d kittest renders dark and light screenshots with
+    wgpu (`cargo test -p sc-app screenshot -- --ignored`, output in `SC_SHOT_DIR`).
+  - Follow-ups: multi-select and marquee selection; rotation handles; title bar is the native
+    one rather than the mock's custom bar; "Save preset" is not built (presets are fixed);
+    the annotation layer is skipped (with a warning) if it exceeds the GPU texture limit, and
+    very large images are shown downscaled; the font list is a fixed table rather than a
+    system font enumeration; the inline text editor uses egui's font, so line breaks while
+    typing can differ slightly from the rendered result; text boxes are resized with the box
+    handles only (no auto-width).
+  - Not verified by hand: the interactive editor with a real capture (mouse drawing, inline
+    text, Save as dialog, clipboard paste into another app) and the hide-on-close / tray
+    "Show editor" flow; the app was started with `--open` and `--capture` and ran without
+    errors until stopped.
+
+- 2026-12-19 (review fixes, separate review agent): all 9 findings and the nits addressed.
+  - Zoom is now physical pixels per image pixel (`View::zoom`), so 100 % and fit are true 1:1
+    at any Windows scale; the image origin snaps to the physical pixel grid. Tests cover zoom
+    ≠ 1, pan, and 150 % scaling.
+  - A new capture no longer drops unsaved annotations: if the open image `is_edited()`, it is
+    exported as `<name>_edited.png` in the library first (toast shows the path). `is_edited()`
+    now compares against the last saved/exported document, so it clears after Save as/Export
+    and after undoing back to it.
+  - Text boxes refit their height (in the same undo step) after a restyle, a resize or an
+    edit; `EditorState` now owns the text measurer.
+  - Canvas layers: a static tile (base pixels + all objects but the one being dragged or
+    slider-edited) re-rendered only when those objects or the zoom step change, at screen
+    resolution when zoomed out (capped at 1:1), plus a small active tile around the dragged
+    object with everything overlapping it in z-order. Tiles include the base pixels, so
+    highlights multiply correctly on the canvas. Timing on a 3840×2160 image with 30 shapes
+    (`cargo test -p sc-app layer_timing -- --ignored --nocapture`): per pointer move, full
+    re-render + upload 60 ms debug / 35 ms release before, active tile 0.4 / 0.3 ms after;
+    static tile at fit zoom 0.25 costs 8.7 / 5.1 ms once per gesture. (The "before" figure
+    includes drawing the base, which the old transparent layer skipped.) While dragged, an
+    object is shown above the objects stacked over it only outside its tile; inside the tile
+    z-order is exact.
+  - Crop snaps to whole pixels, has a 4 px minimum, and a click without a drag keeps the
+    draft; Enter never clears an applied crop.
+  - The inline text box uses the same font file as the renderer (registered with egui per
+    family/weight; usable from the frame after first use). Faked bold (no bold file) still
+    shows regular while typing.
+  - New capture from the editor: the window is excluded from screen captures with
+    `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)` (FFI in `sc-capture`); the 250 ms hide
+    stays only as a fallback if that call fails. Side effect: other screenshot tools cannot
+    capture the editor window either.
+  - `licenses/` (UFL 1.0, Hack, emoji-icon-font MIT) and `THIRD_PARTY_NOTICES.md` added.
+  - Nits: arrow-key nudges are ignored while a widget has focus, and a held key is one undo
+    step; a curved arrow's head uses the chord when the control point sits on the tip; fonts
+    are also looked up in `%LOCALAPPDATA%\Microsoft\Windows\Fonts`; the theme preference
+    persists in `%APPDATA%\ScreenClone\theme.txt` (written on a background thread); object
+    validation rejects negative stroke width, non-positive font size and opacity outside 0–1.
+  - New tests: typing V/X/Delete in a text box types instead of switching tools or deleting
+    (kittest); undo during an active drag; export pixel alignment after a crop; text grows with
+    font size and refits on resize; crop snapping/minimum/stray click; nudge merging; saved
+    marker; region rendering over the base (highlight multiply matches the export).
+  - Not verified by hand: the capture exclusion during a real capture (the call returned
+    success on this machine), and the egui text box matching rendered line breaks exactly.
+
+- 2026-12-19 (second review of `2c7675b`): all 5 findings and both nits fixed.
+  - Text still being typed counts as an unsaved edit: `Editor::take_unsaved()` commits it
+    before deciding whether to auto-export (kittest).
+  - Each opened document gets a generation number; save results carry it, so a late export of
+    an earlier same-second capture cannot mark the new document saved (test).
+  - Auto-exports of replaced documents stay in memory (`output::PendingExports`) until the
+    worker reports success; a failure logs an error and shows a persistent bar above the
+    canvas with Retry (unit test of the tracking).
+  - `WDA_EXCLUDEFROMCAPTURE` is now set only around a "New capture" snapshot (60 ms to take
+    effect) and reset to `WDA_NONE` straight after, so screen sharing still sees the editor.
+    It is used only on Windows build 19041+ (checked with `RtlGetVersion`); otherwise, or if
+    the call fails, the editor is hidden for 250 ms as before.
+  - The inline text box copies a font's bytes only the first time it registers the font.
+  - Zoomed-out tiles are drawn over their true size / scale, so there is no sub-pixel stretch;
+    the active tile's cache key includes the active object and the text being edited.
+  - Found while testing: a plain click with the Text tool could lose the new box, because egui
+    moved focus away on the click's release. The box now keeps claiming focus until the click
+    is over.
+  - Not verified by hand: the capture exclusion during a real "New capture".
 
 ## M3 `.scln` and library
 

@@ -1,0 +1,355 @@
+//! UI tests driving the real editor through `egui_kittest`: keys, pointer drags and buttons.
+
+use eframe::egui::{self, Key, Modifiers, Pos2, Theme, ThemePreference, pos2};
+use egui_kittest::Harness;
+use egui_kittest::kittest::Queryable as _;
+use sc_core::ObjectKind;
+use sc_render::FontBook;
+
+use super::state::Tool;
+use super::{Action, Editor};
+use crate::theme;
+
+struct TestApp {
+    editor: Editor,
+    actions: Vec<Action>,
+}
+
+fn harness() -> Harness<'static, TestApp> {
+    let mut opened = false;
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(1280.0, 800.0))
+        .build_ui_state(
+            move |ui, app: &mut TestApp| {
+                if !opened {
+                    theme::install(ui.ctx());
+                    let img =
+                        image::RgbaImage::from_pixel(400, 300, image::Rgba([200, 210, 220, 255]));
+                    app.editor.open(ui.ctx(), img, "test".into());
+                    opened = true;
+                }
+                let actions = app.editor.show(ui, |_| {});
+                app.actions.extend(actions);
+            },
+            TestApp {
+                editor: Editor::new(FontBook::bundled()),
+                actions: Vec::new(),
+            },
+        );
+    h.run();
+    h
+}
+
+fn tool(h: &Harness<'_, TestApp>) -> Tool {
+    h.state().editor.state().unwrap().tool()
+}
+
+fn objects(h: &Harness<'_, TestApp>) -> usize {
+    h.state().editor.state().unwrap().doc().objects.len()
+}
+
+fn screen(h: &Harness<'_, TestApp>, x: f32, y: f32) -> Pos2 {
+    h.state().editor.mapping().unwrap().to_screen(pos2(x, y))
+}
+
+fn drag(h: &mut Harness<'_, TestApp>, from: Pos2, to: Pos2) {
+    h.hover_at(from);
+    h.run();
+    h.drag_at(from);
+    h.run();
+    let mid = from + (to - from) / 2.0;
+    h.hover_at(mid);
+    h.run();
+    h.hover_at(to);
+    h.run();
+    h.drop_at(to);
+    h.run();
+}
+
+#[test]
+fn tool_shortcuts_switch_tools() {
+    let mut h = harness();
+    assert_eq!(tool(&h), Tool::Select);
+    for (key, want) in [
+        (Key::A, Tool::Arrow),
+        (Key::R, Tool::Shape),
+        (Key::T, Tool::Text),
+        (Key::X, Tool::Crop),
+        (Key::V, Tool::Select),
+    ] {
+        h.key_press(key);
+        h.run();
+        assert_eq!(tool(&h), want, "{key:?}");
+    }
+}
+
+#[test]
+fn tool_rail_buttons_switch_tools() {
+    let mut h = harness();
+    h.get_by_label("Shape (R)").click();
+    h.run();
+    assert_eq!(tool(&h), Tool::Shape);
+}
+
+#[test]
+fn dragging_with_the_arrow_tool_draws_an_arrow_then_undo_redo() {
+    let mut h = harness();
+    h.key_press(Key::A);
+    h.run();
+    let (a, b) = (screen(&h, 50.0, 60.0), screen(&h, 250.0, 160.0));
+    drag(&mut h, a, b);
+    assert_eq!(objects(&h), 1);
+    let doc = h.state().editor.state().unwrap().doc().clone();
+    let ObjectKind::Arrow { start, end, .. } = doc.objects[0].kind else {
+        panic!("expected an arrow, got {:?}", doc.objects[0].kind);
+    };
+    assert!(
+        (start.x - 50.0).abs() < 1.5 && (start.y - 60.0).abs() < 1.5,
+        "{start:?}"
+    );
+    assert!(
+        (end.x - 250.0).abs() < 1.5 && (end.y - 160.0).abs() < 1.5,
+        "{end:?}"
+    );
+
+    h.key_press_modifiers(Modifiers::COMMAND, Key::Z);
+    h.run();
+    assert_eq!(objects(&h), 0, "Ctrl+Z undoes the whole drag");
+    h.key_press_modifiers(Modifiers::COMMAND, Key::Y);
+    h.run();
+    assert_eq!(objects(&h), 1, "Ctrl+Y redoes it");
+    h.get_by_label("Undo (Ctrl+Z)").click();
+    h.run();
+    assert_eq!(objects(&h), 0, "the Undo button works too");
+}
+
+#[test]
+fn delete_removes_the_selection() {
+    let mut h = harness();
+    h.key_press(Key::R);
+    h.run();
+    let (a, b) = (screen(&h, 100.0, 100.0), screen(&h, 200.0, 180.0));
+    drag(&mut h, a, b);
+    assert_eq!(objects(&h), 1);
+    h.key_press(Key::Delete);
+    h.run();
+    assert_eq!(objects(&h), 0);
+}
+
+#[test]
+fn theme_button_cycles_preferences() {
+    let mut h = harness();
+    assert_eq!(
+        h.ctx.options(|o| o.theme_preference),
+        ThemePreference::System
+    );
+    h.get_by_label("Theme").click();
+    h.run();
+    assert_eq!(h.ctx.theme(), Theme::Dark);
+    h.get_by_label("Theme").click();
+    h.run();
+    assert_eq!(h.ctx.theme(), Theme::Light);
+    assert_eq!(
+        h.ctx.global_style().visuals.panel_fill,
+        theme::LIGHT.surface
+    );
+}
+
+#[test]
+fn export_buttons_and_shortcuts_raise_actions() {
+    let mut h = harness();
+    h.get_by_label("Copy").click();
+    h.run();
+    h.key_press_modifiers(Modifiers::COMMAND | Modifiers::SHIFT, Key::S);
+    h.run();
+    h.key_press_modifiers(Modifiers::COMMAND, Key::E);
+    h.run();
+    let a = &h.state().actions;
+    assert!(
+        a.contains(&Action::Copy)
+            && a.contains(&Action::SaveAs)
+            && a.contains(&Action::QuickExport),
+        "{a:?}"
+    );
+}
+
+#[test]
+fn typing_in_a_text_box_does_not_trigger_shortcuts() {
+    let mut h = harness();
+    // A shape that Delete would remove if the shortcut fired.
+    h.key_press(Key::R);
+    h.run();
+    let (a, b) = (screen(&h, 20.0, 20.0), screen(&h, 80.0, 80.0));
+    drag(&mut h, a, b);
+    assert_eq!(objects(&h), 1);
+    h.key_press(Key::T);
+    h.run();
+    let at = screen(&h, 150.0, 150.0);
+    h.drag_at(at);
+    h.run();
+    h.drop_at(at);
+    h.run();
+    h.run();
+    assert!(h.state().editor.state().unwrap().text_edit().is_some());
+    for (key, text) in [(Key::V, "v"), (Key::X, "x")] {
+        h.event(egui::Event::Text(text.into()));
+        h.key_press(key);
+        h.run();
+    }
+    h.key_press(Key::Delete);
+    h.run();
+    let st = h.state().editor.state().unwrap();
+    assert_eq!(
+        st.tool(),
+        Tool::Text,
+        "V and X were typed, not tool switches"
+    );
+    assert_eq!(st.text_edit().unwrap().text, "vx");
+    assert_eq!(objects(&h), 1, "Delete edited the text, not the shape");
+}
+
+#[test]
+fn text_still_being_typed_counts_as_unsaved() {
+    let mut h = harness();
+    h.key_press(Key::T);
+    h.run();
+    let at = screen(&h, 150.0, 150.0);
+    h.hover_at(at);
+    h.run();
+    h.drag_at(at);
+    h.run();
+    h.drop_at(at);
+    h.run();
+    h.run();
+    h.event(egui::Event::Text("note".into()));
+    h.run();
+    assert_eq!(objects(&h), 0, "not committed yet");
+    assert_eq!(
+        h.state()
+            .editor
+            .state()
+            .unwrap()
+            .text_edit()
+            .map(|t| t.text.as_str()),
+        Some("note")
+    );
+    let unsaved = h
+        .state_mut()
+        .editor
+        .take_unsaved()
+        .expect("typing is an edit");
+    assert!(
+        matches!(&unsaved.doc.objects[0].kind, ObjectKind::Text { text, .. } if text == "note")
+    );
+}
+
+#[test]
+fn saved_results_only_apply_to_their_own_document() {
+    use sc_core::Point;
+    let ctx = egui::Context::default();
+    let mut ed = Editor::new(FontBook::bundled());
+    let img = || image::RgbaImage::from_pixel(50, 50, image::Rgba([1, 2, 3, 255]));
+    let edit = |ed: &mut Editor| {
+        let st = ed.state_mut().unwrap();
+        st.set_tool(Tool::Shape);
+        st.pointer_down(Point::new(5.0, 5.0), 1.0);
+        st.pointer_drag(Point::new(30.0, 30.0), 1.0);
+        st.pointer_up();
+    };
+    // Two captures in the same second share a name.
+    ed.open(&ctx, img(), "2026-12-19_10-00-00".into());
+    edit(&mut ed);
+    let first = ed.take_unsaved().unwrap();
+    ed.open(&ctx, img(), "2026-12-19_10-00-00".into());
+    edit(&mut ed);
+    assert_ne!(first.generation, ed.export().unwrap().generation);
+    // The first document's export finishing late must not clear the second's edits.
+    let current = ed.export().unwrap().doc;
+    ed.mark_saved(first.generation, current);
+    assert!(ed.is_edited());
+    let second = ed.export().unwrap();
+    ed.mark_saved(second.generation, second.doc);
+    assert!(!ed.is_edited());
+}
+
+/// Times the old approach (re-render every annotation over the whole canvas on each pointer
+/// move) against the layered one (re-render a tile around the dragged object) on a 4K capture.
+#[test]
+#[ignore = "manual: prints layer timings; run with --release for representative numbers"]
+fn layer_timing() {
+    use sc_core::{Document, Object, Rect, ShapeKind, Size};
+    use sc_render::PixelRect;
+    use std::time::Instant;
+    let (w, h) = (3840, 2160);
+    let img = image::RgbaImage::from_pixel(w, h, image::Rgba([200, 210, 220, 255]));
+    let mut doc = Document::new(Size::new(w, h));
+    for i in 0..30u8 {
+        let f = f32::from(i);
+        doc.objects.push(Object::new(ObjectKind::Shape {
+            rect: Rect::new(100.0 + f * 120.0, 100.0 + f * 60.0, 200.0, 120.0),
+            shape: ShapeKind::Rectangle,
+        }));
+    }
+    let fonts = FontBook::bundled();
+    let pixels = sc_render::premultiplied(&img).unwrap();
+    let full = PixelRect::covering(doc.visible_rect(), w, h).unwrap();
+    let time = |label: &str, f: &dyn Fn()| {
+        let start = Instant::now();
+        for _ in 0..5 {
+            f();
+        }
+        println!(
+            "{label}: {:.1} ms",
+            start.elapsed().as_secs_f64() * 1000.0 / 5.0
+        );
+    };
+    let upload = |pm: &sc_render::Pixmap| {
+        let _ = egui::ColorImage::from_rgba_premultiplied(
+            [pm.width() as usize, pm.height() as usize],
+            pm.data(),
+        );
+    };
+    time("before: full-res layer of every object per move", &|| {
+        let pm = sc_render::render_region(&doc, &pixels, full, 1.0, &fonts, &|_| true).unwrap();
+        upload(&pm);
+    });
+    let active = &doc.objects[15];
+    let around = PixelRect::covering(sc_render::paint_bounds(active), w, h).unwrap();
+    time("after: tile around the dragged object per move", &|| {
+        let pm = sc_render::render_region(&doc, &pixels, around, 1.0, &fonts, &|_| true).unwrap();
+        upload(&pm);
+    });
+    time(
+        "after: static layer at fit zoom (0.25), once per drag",
+        &|| {
+            let pm =
+                sc_render::render_region(&doc, &pixels, full, 0.25, &fonts, &|_| true).unwrap();
+            upload(&pm);
+        },
+    );
+}
+
+#[test]
+#[ignore = "manual: writes editor screenshots to SC_SHOT_DIR (default: the temp folder)"]
+fn screenshot() {
+    let dir =
+        std::env::var_os("SC_SHOT_DIR").map_or_else(std::env::temp_dir, std::path::PathBuf::from);
+    for (name, pref) in [
+        ("dark", ThemePreference::Dark),
+        ("light", ThemePreference::Light),
+    ] {
+        let mut h = harness();
+        h.ctx.set_theme(pref);
+        h.key_press(Key::A);
+        h.run();
+        let (a, b) = (screen(&h, 40.0, 40.0), screen(&h, 300.0, 200.0));
+        drag(&mut h, a, b);
+        h.key_press(Key::R);
+        h.run();
+        let (a, b) = (screen(&h, 60.0, 180.0), screen(&h, 200.0, 260.0));
+        drag(&mut h, a, b);
+        h.run();
+        let img = h.render().unwrap();
+        img.save(dir.join(format!("editor-{name}.png"))).unwrap();
+    }
+}

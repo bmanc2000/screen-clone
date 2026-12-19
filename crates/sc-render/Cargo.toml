@@ -1,5 +1,6 @@
 [package]
 name = "sc-render"
+description = "Screen Clone renderer: flattens a document onto its capture and exports images"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -7,6 +8,12 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+ab_glyph.workspace = true
+epaint_default_fonts.workspace = true
+image.workspace = true
+sc-core.workspace = true
+thiserror.workspace = true
+tiny-skia.workspace = true
 
 [lints]
 workspace = true

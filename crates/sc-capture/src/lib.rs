@@ -19,11 +19,24 @@ pub use geometry::{MonitorMapping, PxPoint, PxRect};
 pub use image::RgbaImage;
 pub use snapshot::Snapshot;
 #[cfg(windows)]
-pub use windows::{WindowsBackend, bring_to_front};
+pub use windows::{
+    WindowsBackend, bring_to_front, exclude_from_capture, supports_capture_exclusion,
+};
 
 /// Off Windows there is no foreground lock to work around.
 #[cfg(not(windows))]
 pub fn bring_to_front(_window_title: &str) -> bool {
+    false
+}
+
+/// Off Windows windows cannot be excluded from capture; callers hide them instead.
+#[cfg(not(windows))]
+pub fn exclude_from_capture(_hwnd: isize, _exclude: bool) -> bool {
+    false
+}
+
+#[cfg(not(windows))]
+pub fn supports_capture_exclusion() -> bool {
     false
 }
 

@@ -4,12 +4,14 @@
 //! ordered list of annotation [`Object`]s. Pixels live in `sc-format`'s archive; this crate only
 //! describes them, so it builds and tests anywhere.
 
+pub mod command;
 pub mod geometry;
 pub mod object;
 pub mod style;
 
 use serde::{Deserialize, Serialize};
 
+pub use command::{Command, CommandError, History};
 pub use geometry::{Point, Rect, Size};
 pub use object::{Object, ObjectId, ObjectKind, ShapeKind, StepSequence};
 pub use style::{Color, LineCap, ParseColorError, Style};
