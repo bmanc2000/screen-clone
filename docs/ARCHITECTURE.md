@@ -32,10 +32,10 @@ sc-app ──┬──> sc-capture ──┐
 | --- | --- | --- |
 | `sc-core` | Document model: canvas, crop, annotation objects, styles, metadata; commands with undo/redo | `serde`, `serde_json`, `uuid`, `thiserror` |
 | `sc-render` | Rasterises a document: export, thumbnails, blur/pixelate, spotlight, magnify, effects | `tiny-skia`, `image` (PNG/JPEG/WebP/BMP), `ab_glyph`, `epaint_default_fonts` (bundled fallback font) |
-| `sc-format` | Reads and writes `.scln` archives; `.snagx` import (M5) | `zip`, `serde_json`, `sha2` |
-| `sc-library` | Library folder, SQLite index, watcher, search, tags, trash | `rusqlite` (bundled), `notify` |
+| `sc-format` | Reads and writes `.scln` archives atomically; `.snagx` import (M5) | `zip` (deflate only), `serde_json`, `sha2`, `image` (PNG, WebP thumbnail) |
+| `sc-library` | Library folder, SQLite index, watcher, search, tags, trash | `rusqlite` (bundled SQLite), `notify`, `jiff` |
 | `sc-capture` | `CaptureBackend` trait, Windows backend (monitors, windows, DPI, cursor), fake backend for tests | `xcap`, `windows-sys`, `image` |
-| `sc-app` | Tray, global hotkeys, overlay, editor and library UI, settings | `eframe`/`egui`, `global-hotkey`, `tray-icon`, `arboard`, `jiff`, `rfd`; `egui_kittest` for tests |
+| `sc-app` | Tray, global hotkeys, overlay, editor and library UI, settings | `eframe`/`egui`, `global-hotkey`, `tray-icon`, `arboard`, `jiff`, `rfd`; `egui_kittest` and `tempfile` for tests |
 
 ### Dependency rules
 
@@ -52,9 +52,12 @@ sc-app ──┬──> sc-capture ──┐
    highlights, the region rectangle, magnifier and toolbar.
 4. **Commit**: the selected pixels plus metadata (time, app, window title, monitor, DPI) become an
    `sc_core::Document` with the cursor as its own object.
-5. **Persist first**: `sc-format` writes the `.scln` into the library folder and `sc-library`
-   indexes it before the editor opens, so a crash never loses a capture.
+5. **Persist first**: on the output worker thread, the capture is copied to the clipboard,
+   `sc-format` writes the `.scln` into the library folder and `sc-library` indexes it; only
+   then does the editor open it, so a crash never loses a capture. (If the file cannot be
+   written the capture still opens, unsaved, with an error.)
 6. **Edit**: the editor mutates the document only through `sc_core::Command`s (undo/redo).
+   Ctrl+S, switching to another capture, and quitting save it back into the same `.scln`.
 7. **Export**: `sc-render` flattens to PNG/JPEG/WebP/BMP or to the clipboard.
 
 ## The `.scln` format
@@ -78,12 +81,37 @@ assets/<sha256>.png   cursor and any other bitmap object
 - Blur, spotlight and magnify store parameters and re-render from `base.png`.
 - `formatVersion` major bumps are rejected with a clear error; unknown fields within a major are
   ignored. Saves are atomic (temp file in the same folder, then rename).
+- `manifest.json` has its own `formatVersion` (archive layout, currently 1) besides
+  `document.json`'s; both are checked. Unknown entries are ignored.
+- `metadata.json` also holds the library's `tags` and `favorite`, so they live in the file and
+  survive an index rebuild. A tag or favourite change rewrites only `metadata.json`, copying
+  the other entries raw. Saving from the editor keeps the tags and favourite already in the
+  file, so library edits made while a capture is open are not overwritten.
+- `base.png` bytes are kept in memory with the document, so a save never re-encodes it.
+  `flattened.png` and `thumbnail.webp` (lossless, at most 320 px wide and 2048 px tall) are
+  re-rendered on every save; readers treat them as caches and do not require them.
+- Only assets referenced by Image objects are written; each is checked against its SHA-256
+  name on write and read, and the same bitmap is stored once.
+- Reading never trusts the archive: at most 4096 entries; names with `..`, a root, a drive or a
+  backslash reject the file; JSON entries are read through a 32 MiB limit and images through
+  512 MiB whatever their headers say; PNG decoding is capped at 32768 px per side and 2 GiB of
+  allocation; `base.png` must match the canvas.
 
 ## Library
 
 - Default folder `Documents\Screen Clone`; index at `%LOCALAPPDATA%\ScreenClone\library.db`.
-- Files are the source of truth; the index can always be rebuilt from them.
-- Trash is an app folder purged after 30 days.
+- Files are the source of truth; the index can always be rebuilt from them. Only `.scln` files
+  directly in the folder (and in `Trash`) are indexed; other files, subfolders, temp files and
+  unreadable captures are skipped.
+- On start-up a sync compares each file's size and modification time with the index and
+  re-reads only changed files; a `notify` watcher (300 ms debounce) keeps it current while the
+  app runs. The schema has a version (`PRAGMA user_version`) with append-only migrations; an
+  index from a newer build is dropped and rebuilt.
+- Search matches every word, case-insensitively (Unicode lower-casing in Rust, then `instr`,
+  so no wildcards), against the file name, window title, app, URL and tags.
+- Trash is the `Trash` subfolder. Moving a capture there sets its modification time to now;
+  captures whose time is over 30 days old are purged at start-up. Restoring never overwrites
+  a newer capture with the same name (it gets a `_2` suffix).
 
 ## UI
 
@@ -139,3 +167,7 @@ assets/<sha256>.png   cursor and any other bitmap object
 | 2026-12-19 | Editor canvas draws annotations with `sc-render` into a texture | The canvas matches the export pixel for pixel; one renderer to test |
 | 2026-12-19 | `ab_glyph` + glyph outlines filled by tiny-skia for text, not `cosmic-text` | Small and pure Rust, no new duplicate crates; no complex shaping needed yet |
 | 2026-12-19 | Closing the editor hides it to the tray; Quit is in the tray menu | The app must stay alive for the capture hotkey |
+| 2026-12-19 | Tags and favourites are stored in each `.scln`'s `metadata.json` | Files are the source of truth; a rebuilt index keeps them |
+| 2026-12-19 | The trash time is the file's modification time, set when it is trashed | Survives index rebuilds without another field in the file |
+| 2026-12-19 | The editor opens a capture only after its `.scln` is written (on the worker) | "Persist first" without blocking the UI thread; costs the save time on capture-to-editor latency |
+| 2026-12-19 | The library is a second egui viewport; changes go through the output worker | Keeps file writes off the UI thread and in order with editor saves |

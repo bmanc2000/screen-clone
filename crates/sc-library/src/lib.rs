@@ -398,10 +398,10 @@ impl Library {
         let name = path
             .file_stem()
             .map_or_else(String::new, |s| s.to_string_lossy().into_owned());
-        let captured_at = m
-            .captured_at
-            .parse::<jiff::Timestamp>()
-            .map_or(modified.div_euclid(1_000_000_000), jiff::Timestamp::as_second);
+        let captured_at = m.captured_at.parse::<jiff::Timestamp>().map_or(
+            modified.div_euclid(1_000_000_000),
+            jiff::Timestamp::as_second,
+        );
         let mut conn = self.conn();
         let tx = conn.transaction()?;
         let id: i64 = tx.query_row(

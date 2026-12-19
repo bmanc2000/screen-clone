@@ -294,19 +294,83 @@ Notes:
 
 ## M3 `.scln` and library
 
-- [ ] `sc-format` writer and reader, atomic save, version checks
-- [ ] Assets by SHA-256; thumbnail and flattened render on save
-- [ ] Round-trip, corrupt-file and size tests
-- [ ] `sc-library`: SQLite schema, migrations, index build and rebuild
-- [ ] Folder watcher keeps the index current
-- [ ] Search across name, window title, app, URL, tags
-- [ ] Tags, favourites, trash with 30-day purge
-- [ ] Library window: sidebar filters, grid/list, details panel, actions
-- [ ] Editor filmstrip of recent captures
-- [ ] Captures saved as `.scln` before the editor opens
+- [x] `sc-format` writer and reader, atomic save, version checks
+- [x] Assets by SHA-256; thumbnail and flattened render on save
+- [x] Round-trip, corrupt-file and size tests
+- [x] `sc-library`: SQLite schema, migrations, index build and rebuild
+- [x] Folder watcher keeps the index current
+- [x] Search across name, window title, app, URL, tags
+- [x] Tags, favourites, trash with 30-day purge
+- [x] Library window: sidebar filters, grid/list, details panel, actions
+- [x] Editor filmstrip of recent captures
+- [x] Captures saved as `.scln` before the editor opens
 - [ ] Independent code review; findings addressed
 
 Notes:
+
+- 2026-12-19 (branch `m3-library`): `.scln` format, library index and library window built.
+  - `sc-format`: `Contents` (document with metadata, base image and its PNG bytes, assets by
+    SHA-256) is written with `write_to`/`save`/`save_new` and read with `read`, plus partial
+    reads for the library (`read_summary` without decoding images, `read_thumbnail`,
+    `read_flattened`) and `update_metadata`, which rewrites only `metadata.json`. The atomic
+    file helpers from M1's `output.rs` moved to `sc_format::atomic` (reserve a name with
+    `create_new`, write a hidden temp file in the same folder, rename with retries on sharing
+    violations, fall back to the next free name) and are used for every save, Save as and
+    export. Format decisions (limits, entry-name checks, tags in `metadata.json`) are in
+    ARCHITECTURE.md.
+  - `sc-library`: `Library::open(root, db)` (both injectable; tests use temp folders),
+    `sync`/`rebuild`/`refresh_path`, `search(Query)` with scope (all, favourites, trash), text,
+    date range, app, tag, sort and limit, `counts` for the sidebar, `add_tag`/`remove_tag`/
+    `set_favorite`, `move_to_trash`/`restore`/`purge_trash`, and `watch::watch` (notify,
+    recursive, debounced; a rescan event, an error or an event on the folder or trash itself
+    triggers a full sync). A revision counter tells views when to query again.
+  - App: a capture is copied and written as `YYYY-MM-DD_HH-MM-SS.scln` (with `_2`… on clashes)
+    and indexed on the output worker, then opened. Metadata comes from the snapshot: capture
+    time (UTC, RFC 3339), the app and title of the window under the middle of the region, the
+    monitor's name and scale. The editor saves back into the same file (Ctrl+S or the Save
+    button); switching captures (filmstrip, library, a new capture) saves unsaved edits first,
+    tracked by generation in `output::PendingSaves` until written, with the M2 alert bar and
+    Retry on failure; quitting writes unsaved and pending saves on the UI thread. Save as and
+    Ctrl+E (`_edited.png` next to the captures, not indexed) no longer count as saving the
+    document. `--open` accepts a `.scln` (saves back to it) or an image (saved as a new
+    capture on Ctrl+S).
+  - Library window (a second viewport; tray "Open library", the editor's Library button and the
+    Open-library hotkey): sidebar with New capture, All captures, Favourites, Last 7 days,
+    Trash, Today, This week, years, source apps and tags with counts; header with count,
+    search, sort (newest, oldest, name) and grid/list; cards grouped Today / Yesterday /
+    Earlier this week / Earlier this month / month; details panel with preview, metadata, tags
+    (click a chip to remove, "+ Tag" to add), favourite star, Open in editor (also
+    double-click), Copy image, Export (Save as dialog for the flattened image), Show in
+    Explorer (`explorer /select,"…"`), Move to Trash or Restore. Changes run on the output
+    worker, after any queued save; if the open document is trashed or restored, later saves
+    follow it. Thumbnails load on a background thread into a 400-texture cache keyed by path
+    and modification time.
+  - Filmstrip: up to 30 recent captures from the index with thumbnails; the open one is
+    outlined; clicking another switches to it.
+  - Tests: 20 in `sc-format` (round trip, layout and compression, 320 px thumbnails, no
+    bitmaps in JSON, asset dedupe and tampering, each missing part, corrupt/truncated/flipped
+    bytes, newer versions, unknown fields and entries, unsafe names, oversized entries, canvas
+    mismatch, atomic save, metadata-only rewrite; atomic helpers including a briefly locked
+    target); 11 in `sc-library` (schema, newer-schema rebuild, sync, non-`.scln` and broken
+    files, case-insensitive and Unicode search, filters and sorting, tags and favourites
+    surviving an index rebuild, counts, trash/restore/purge, offline changes, and the watcher
+    following add/modify/rename/move-to-trash/delete with 10 s timeouts); in `sc-app`, worker
+    tests on temp folders (capture saved and indexed, save back keeping library tags, unsaved
+    documents saved new, failed saves, pending saves, library jobs, export), reopening a saved
+    document restores editable annotations, thumbnails, date grouping and filter ranges, and
+    `egui_kittest` tests of the library window (sidebar filters, search, details actions,
+    trash and restore). An `#[ignore]`d test renders the library in both themes
+    (`cargo test -p sc-app library_window::tests::screenshot -- --ignored`, output in
+    `SC_SHOT_DIR`); the result matches the mocks' layout.
+  - Not done / follow-ups: the cursor is still drawn into the pixels rather than stored as an
+    Image object with an asset (the renderer draws Image objects as placeholders until M4);
+    no URL is captured (nothing provides one yet); subfolders of the library are not indexed;
+    PNGs from M1/M2 are not imported; capture-to-editor now includes the `.scln` write
+    (PNG encode of base and flattened image plus thumbnail), to be measured in the M5
+    performance pass; no keyboard shortcuts in the library window yet.
+  - Not verified by hand: the interactive library window (mouse use, Explorer, Export
+    dialog, clipboard), filmstrip switching, and capture → editor → Ctrl+S → library with a
+    real capture. The app was started and ran without errors (index created and synced).
 
 ## M4 Full toolset
 
