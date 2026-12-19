@@ -32,6 +32,13 @@ pub struct Metadata {
     pub monitor: String,
     /// Windows display scale, 1.0 = 100 %. Never zero.
     pub scale_factor: f32,
+    /// Library tags, in the order they were added. Kept in the file (not only the library
+    /// index) so a rebuilt index keeps them.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+    /// Marked as a favourite in the library.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub favorite: bool,
 }
 
 impl Default for Metadata {
@@ -43,6 +50,8 @@ impl Default for Metadata {
             url: None,
             monitor: String::new(),
             scale_factor: 1.0,
+            tags: Vec::new(),
+            favorite: false,
         }
     }
 }

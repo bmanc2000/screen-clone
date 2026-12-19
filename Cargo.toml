@@ -13,6 +13,8 @@ repository = "https://github.com/bmanc2000/screen-clone"
 # Internal crates are added here as they are used by other crates.
 sc-capture = { path = "crates/sc-capture", version = "0.1.0" }
 sc-core = { path = "crates/sc-core", version = "0.1.0" }
+sc-format = { path = "crates/sc-format", version = "0.1.0" }
+sc-library = { path = "crates/sc-library", version = "0.1.0" }
 sc-render = { path = "crates/sc-render", version = "0.1.0" }
 
 # External crates: latest stable releases as of 2026-12-19
@@ -26,11 +28,15 @@ epaint_default_fonts = "0.38.1"
 global-hotkey = "0.11.0"
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "webp", "bmp"] }
 jiff = "1.1.1"
+notify = "9.0.1"
 proptest = "1.12.0"
 raw-window-handle = "0.6.2"
 rfd = "0.18.0"
+rusqlite = { version = "0.44.0", features = ["bundled"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
+sha2 = "0.11.3"
+tempfile = "3.27.0"
 thiserror = "2.0.21"
 tiny-skia = "0.12.0"
 tracing = "0.1.45"
@@ -39,6 +45,7 @@ tray-icon = "0.28.0"
 uuid = { version = "1.29.3", features = ["v4", "serde"] }
 windows-sys = { version = "0.101.0", features = ["Wdk_System_SystemServices", "Win32_Foundation", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_UI_HiDpi", "Win32_UI_WindowsAndMessaging"] }
 xcap = { version = "0.10.2", default-features = false }
+zip = { version = "9.10.0", default-features = false, features = ["deflate"] }
 
 [workspace.lints.rust]
 # deny, not forbid: sc-capture must allow unsafe for Win32 calls (with `#![allow(unsafe_code)]`).

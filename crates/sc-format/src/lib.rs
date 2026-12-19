@@ -1,6 +1,575 @@
-//! Reads and writes the `.scln` archive format.
+//! Reads and writes the `.scln` archive format: a ZIP of JSON and images.
 //!
-//! Implemented in milestone M3 (see `docs/PLAN.md` and `docs/ARCHITECTURE.md`).
+//! ```text
+//! manifest.json        formatVersion, appVersion, part list
+//! document.json        canvas size, crop, objects in z-order (sc_core::Document)
+//! metadata.json        capture time, source app, window title, URL, monitor, DPI, tags
+//! base.png             original pixels, never modified
+//! flattened.png        current render, for other apps and quick preview
+//! thumbnail.webp       at most 320 px wide, for the library grid
+//! assets/<sha256>.png  bitmaps referenced by Image objects (the cursor, pasted images)
+//! ```
+//!
+//! JSON entries are deflated; images are stored (they are compressed already). Bitmaps never
+//! go into JSON. Saves are atomic (see [`atomic`]). Reading never trusts sizes from the file:
+//! entries are read through hard limits, entry names are checked, and image decoding has
+//! dimension and allocation limits.
+
+pub mod atomic;
+
+use std::collections::BTreeMap;
+use std::fs::File;
+use std::io::{self, BufReader, Cursor, Read, Seek, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use image::{ImageEncoder as _, RgbaImage};
+use sc_core::{Document, Metadata, ObjectKind};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
+use zip::write::SimpleFileOptions;
+use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
 /// File extension of Screen Clone documents, without the dot.
 pub const EXTENSION: &str = "scln";
+
+/// Major version of the archive layout. Readers reject a newer major version.
+pub const FORMAT_VERSION: u32 = 1;
+
+/// Width of `thumbnail.webp` (narrower images keep their width).
+pub const THUMBNAIL_WIDTH: u32 = 320;
+/// Tallest thumbnail written, so a very tall, thin capture does not make a huge thumbnail.
+const THUMBNAIL_MAX_HEIGHT: u32 = 2048;
+
+pub const MANIFEST: &str = "manifest.json";
+pub const DOCUMENT: &str = "document.json";
+pub const METADATA: &str = "metadata.json";
+pub const BASE: &str = "base.png";
+pub const FLATTENED: &str = "flattened.png";
+pub const THUMBNAIL: &str = "thumbnail.webp";
+const ASSET_DIR: &str = "assets/";
+
+/// Most entries an archive may have.
+const MAX_ENTRIES: usize = 4096;
+/// Largest JSON entry read, uncompressed.
+const MAX_JSON_BYTES: u64 = 32 << 20;
+/// Largest image entry read, uncompressed.
+const MAX_IMAGE_BYTES: u64 = 512 << 20;
+/// Largest image accepted, per side, and the most memory a decoder may allocate.
+const MAX_IMAGE_SIDE: u32 = 32_768;
+const MAX_DECODE_ALLOC: u64 = 2 << 30;
+
+/// Why an archive could not be read or written.
+#[derive(Debug, thiserror::Error)]
+pub enum FormatError {
+    #[error("{path}: {source}")]
+    Io { path: PathBuf, source: io::Error },
+    #[error("not a valid .scln archive: {0}")]
+    Zip(#[from] zip::result::ZipError),
+    #[error("the archive has no {0}")]
+    Missing(String),
+    #[error("{name} is larger than the {limit}-byte limit")]
+    TooLarge { name: String, limit: u64 },
+    #[error("the archive has too many entries ({0})")]
+    TooManyEntries(usize),
+    #[error("the archive has an unsafe entry name {0:?}")]
+    UnsafeName(String),
+    #[error(".scln format version {found} is newer than this app supports ({supported})")]
+    UnsupportedVersion { found: u32, supported: u32 },
+    #[error("invalid {name}: {source}")]
+    Json {
+        name: &'static str,
+        source: serde_json::Error,
+    },
+    #[error(transparent)]
+    Document(#[from] sc_core::DocumentError),
+    #[error("invalid image {name}: {source}")]
+    Image {
+        name: String,
+        source: image::ImageError,
+    },
+    #[error("base.png is {found:?} but the document's canvas is {expected:?}")]
+    SizeMismatch {
+        found: (u32, u32),
+        expected: (u32, u32),
+    },
+    #[error("asset {0} does not match its SHA-256 name")]
+    BadAsset(String),
+}
+
+pub type Result<T, E = FormatError> = std::result::Result<T, E>;
+
+fn io_err(path: &Path) -> impl FnOnce(io::Error) -> FormatError + '_ {
+    move |source| FormatError::Io {
+        path: path.to_path_buf(),
+        source,
+    }
+}
+
+/// `manifest.json`. Unknown fields are ignored, so files from newer builds of the same major
+/// version still open.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Manifest {
+    pub format_version: u32,
+    #[serde(default)]
+    pub app_version: String,
+    #[serde(default)]
+    pub parts: Vec<String>,
+}
+
+/// Everything needed to save a document, and everything a full read returns.
+#[derive(Debug, Clone)]
+pub struct Contents {
+    /// The annotations, with [`Document::metadata`] filled from `metadata.json`.
+    pub document: Document,
+    /// The original pixels.
+    pub base: Arc<RgbaImage>,
+    /// `base` encoded as PNG: the exact bytes of `base.png`, kept so a save does not encode
+    /// the (never changing) base image again.
+    pub base_png: Arc<[u8]>,
+    /// PNG bitmaps by lowercase hex SHA-256 of their bytes; see [`Contents::add_asset`].
+    pub assets: BTreeMap<String, Arc<[u8]>>,
+}
+
+impl Contents {
+    /// A new document for `base`, which is encoded as PNG here.
+    ///
+    /// # Errors
+    /// When `base` cannot be encoded (for example it is empty).
+    pub fn new(document: Document, base: RgbaImage) -> Result<Self> {
+        let base_png = encode_png(&base).map_err(|source| FormatError::Image {
+            name: BASE.into(),
+            source,
+        })?;
+        Ok(Self {
+            document,
+            base: Arc::new(base),
+            base_png: base_png.into(),
+            assets: BTreeMap::new(),
+        })
+    }
+
+    /// Stores a PNG bitmap and returns the hash an Image object refers to it by. Adding the
+    /// same bytes twice stores them once.
+    pub fn add_asset(&mut self, png: Vec<u8>) -> String {
+        let hash = sha256_hex(&png);
+        self.assets
+            .entry(hash.clone())
+            .or_insert_with(|| png.into());
+        hash
+    }
+}
+
+/// Lowercase hex SHA-256 of `bytes`.
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    Sha256::digest(bytes)
+        .iter()
+        .fold(String::with_capacity(64), |mut s, b| {
+            let _ = write!(s, "{b:02x}");
+            s
+        })
+}
+
+fn is_hash(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn asset_name(hash: &str) -> String {
+    format!("{ASSET_DIR}{hash}.png")
+}
+
+/// The asset hashes the document's Image objects refer to, without duplicates.
+fn referenced_assets(doc: &Document) -> std::collections::BTreeSet<&str> {
+    doc.objects
+        .iter()
+        .filter_map(|o| match &o.kind {
+            ObjectKind::Image { asset, .. } => Some(asset.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Fast PNG encoding: captures compress well even at the fastest setting, and saves must be
+/// quick.
+fn encode_png(img: &RgbaImage) -> Result<Vec<u8>, image::ImageError> {
+    let mut out = Vec::new();
+    image::codecs::png::PngEncoder::new_with_quality(
+        &mut out,
+        image::codecs::png::CompressionType::Fast,
+        image::codecs::png::FilterType::Adaptive,
+    )
+    .write_image(
+        img.as_raw(),
+        img.width(),
+        img.height(),
+        image::ExtendedColorType::Rgba8,
+    )?;
+    Ok(out)
+}
+
+/// The thumbnail of `flattened`: [`THUMBNAIL_WIDTH`] wide at most, as lossless WebP.
+///
+/// # Errors
+/// When `flattened` is empty or encoding fails.
+pub fn thumbnail(flattened: &RgbaImage) -> Result<Vec<u8>, image::ImageError> {
+    let (w, h) = flattened.dimensions();
+    let tw = w.clamp(1, THUMBNAIL_WIDTH);
+    let th = u32::try_from(u64::from(h) * u64::from(tw) / u64::from(w.max(1)))
+        .unwrap_or(u32::MAX)
+        .clamp(1, THUMBNAIL_MAX_HEIGHT);
+    let small;
+    let img = if (tw, th) == (w, h) {
+        flattened
+    } else {
+        small = image::imageops::resize(flattened, tw, th, image::imageops::FilterType::Triangle);
+        &small
+    };
+    let mut out = Vec::new();
+    image::codecs::webp::WebPEncoder::new_lossless(&mut out).write_image(
+        img.as_raw(),
+        img.width(),
+        img.height(),
+        image::ExtendedColorType::Rgba8,
+    )?;
+    Ok(out)
+}
+
+fn json<T: Serialize>(name: &'static str, value: &T) -> Result<Vec<u8>> {
+    serde_json::to_vec_pretty(value).map_err(|source| FormatError::Json { name, source })
+}
+
+/// Writes the archive for `contents` to `w`. `flattened` is the current render, from which the
+/// thumbnail is made.
+///
+/// # Errors
+/// When the document is invalid, does not match the base image, refers to a missing asset, or
+/// writing fails.
+pub fn write_to<W: Write + Seek>(w: W, contents: &Contents, flattened: &RgbaImage) -> Result<W> {
+    let doc = &contents.document;
+    let doc_json = doc.to_json()?;
+    let expected = (doc.canvas.width, doc.canvas.height);
+    if contents.base.dimensions() != expected {
+        return Err(FormatError::SizeMismatch {
+            found: contents.base.dimensions(),
+            expected,
+        });
+    }
+    let mut assets = Vec::new();
+    for hash in referenced_assets(doc) {
+        let bytes = contents
+            .assets
+            .get(hash)
+            .ok_or_else(|| FormatError::Missing(asset_name(hash)))?;
+        if !is_hash(hash) || sha256_hex(bytes) != hash {
+            return Err(FormatError::BadAsset(hash.to_owned()));
+        }
+        assets.push((asset_name(hash), bytes));
+    }
+    let image_err = |name: &str| {
+        let name = name.to_owned();
+        move |source| FormatError::Image { name, source }
+    };
+    let flattened_png = encode_png(flattened).map_err(image_err(FLATTENED))?;
+    let thumb = thumbnail(flattened).map_err(image_err(THUMBNAIL))?;
+
+    let mut parts: Vec<String> = [DOCUMENT, METADATA, BASE, FLATTENED, THUMBNAIL]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    parts.extend(assets.iter().map(|(n, _)| n.clone()));
+    let manifest = Manifest {
+        format_version: FORMAT_VERSION,
+        app_version: env!("CARGO_PKG_VERSION").to_owned(),
+        parts,
+    };
+
+    let deflated = SimpleFileOptions::default()
+        .compression_method(CompressionMethod::Deflated)
+        .large_file(false);
+    let stored = SimpleFileOptions::default()
+        .compression_method(CompressionMethod::Stored)
+        .large_file(true);
+    let mut zip = ZipWriter::new(w);
+    let entries: [(&str, &[u8], SimpleFileOptions); 6] = [
+        (MANIFEST, &json(MANIFEST, &manifest)?, deflated),
+        (DOCUMENT, doc_json.as_bytes(), deflated),
+        (METADATA, &json(METADATA, &doc.metadata)?, deflated),
+        (BASE, &contents.base_png, stored),
+        (FLATTENED, &flattened_png, stored),
+        (THUMBNAIL, &thumb, stored),
+    ];
+    for (name, bytes, options) in entries {
+        zip.start_file(name, options)?;
+        zip.write_all(bytes).map_err(zip::result::ZipError::Io)?;
+    }
+    for (name, bytes) in assets {
+        zip.start_file(name, stored)?;
+        zip.write_all(bytes).map_err(zip::result::ZipError::Io)?;
+    }
+    Ok(zip.finish()?)
+}
+
+/// Saves `contents` to `path`, atomically replacing any existing file.
+///
+/// # Errors
+/// See [`write_to`]; on any error `path` is left as it was.
+pub fn save(path: &Path, contents: &Contents, flattened: &RgbaImage) -> Result<()> {
+    let bytes = write_to(Cursor::new(Vec::new()), contents, flattened)?.into_inner();
+    atomic::write_replace(path, |w| w.write_all(&bytes)).map_err(io_err(path))
+}
+
+/// Saves `contents` as a new file `dir/stem.scln` (or `stem_2.scln`… if taken) and returns its
+/// path.
+///
+/// # Errors
+/// See [`write_to`]; on any error nothing is left behind.
+pub fn save_new(
+    dir: &Path,
+    stem: &str,
+    contents: &Contents,
+    flattened: &RgbaImage,
+) -> Result<PathBuf> {
+    let bytes = write_to(Cursor::new(Vec::new()), contents, flattened)?.into_inner();
+    atomic::write_new(dir, stem, EXTENSION, |w| w.write_all(&bytes)).map_err(io_err(dir))
+}
+
+/// An open archive whose entry count and names have been checked.
+struct Archive<R> {
+    zip: ZipArchive<R>,
+}
+
+/// True when an entry name is a plain relative path: no drive, root, `..` or backslash.
+fn is_safe_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with('/')
+        && !name.contains('\\')
+        && !name.contains(':')
+        && !name.contains('\0')
+        && name.split('/').all(|c| c != "..")
+}
+
+impl<R: Read + Seek> Archive<R> {
+    fn new(reader: R) -> Result<Self> {
+        let zip = ZipArchive::new(reader)?;
+        if zip.len() > MAX_ENTRIES {
+            return Err(FormatError::TooManyEntries(zip.len()));
+        }
+        for name in zip.file_names() {
+            let name = name?;
+            if !is_safe_name(&name) {
+                return Err(FormatError::UnsafeName(name.into_owned()));
+            }
+        }
+        Ok(Self { zip })
+    }
+
+    /// The bytes of entry `name`, or `None` if it is missing. Reads at most `limit` bytes,
+    /// whatever size the archive claims.
+    fn read(&mut self, name: &str, limit: u64) -> Result<Option<Vec<u8>>> {
+        let entry = match self.zip.by_name(name) {
+            Ok(e) => e,
+            Err(zip::result::ZipError::FileNotFound) => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        let mut out = Vec::new();
+        entry
+            .take(limit + 1)
+            .read_to_end(&mut out)
+            .map_err(zip::result::ZipError::Io)?;
+        if out.len() as u64 > limit {
+            return Err(FormatError::TooLarge {
+                name: name.to_owned(),
+                limit,
+            });
+        }
+        Ok(Some(out))
+    }
+
+    fn require(&mut self, name: &str, limit: u64) -> Result<Vec<u8>> {
+        self.read(name, limit)?
+            .ok_or_else(|| FormatError::Missing(name.to_owned()))
+    }
+
+    fn manifest(&mut self) -> Result<Manifest> {
+        let bytes = self.require(MANIFEST, MAX_JSON_BYTES)?;
+        let m: Manifest = serde_json::from_slice(&bytes).map_err(|source| FormatError::Json {
+            name: MANIFEST,
+            source,
+        })?;
+        if m.format_version > FORMAT_VERSION {
+            return Err(FormatError::UnsupportedVersion {
+                found: m.format_version,
+                supported: FORMAT_VERSION,
+            });
+        }
+        Ok(m)
+    }
+
+    /// `document.json` with `metadata.json` merged in, validated.
+    fn document(&mut self) -> Result<Document> {
+        let bytes = self.require(DOCUMENT, MAX_JSON_BYTES)?;
+        let text = std::str::from_utf8(&bytes).map_err(|e| FormatError::Json {
+            name: DOCUMENT,
+            source: serde_json::Error::io(io::Error::new(io::ErrorKind::InvalidData, e)),
+        })?;
+        let mut doc = Document::from_json(text)?;
+        doc.metadata = self.metadata()?;
+        doc.validate().map_err(sc_core::DocumentError::from)?;
+        Ok(doc)
+    }
+
+    fn metadata(&mut self) -> Result<Metadata> {
+        let bytes = self.require(METADATA, MAX_JSON_BYTES)?;
+        serde_json::from_slice(&bytes).map_err(|source| FormatError::Json {
+            name: METADATA,
+            source,
+        })
+    }
+}
+
+fn open(path: &Path) -> Result<Archive<BufReader<File>>> {
+    let file = File::open(path).map_err(io_err(path))?;
+    Archive::new(BufReader::new(file))
+}
+
+/// Decodes a PNG entry with dimension and allocation limits.
+fn decode_png(name: &str, bytes: &[u8]) -> Result<RgbaImage> {
+    let err = |source| FormatError::Image {
+        name: name.to_owned(),
+        source,
+    };
+    let mut reader = image::ImageReader::with_format(Cursor::new(bytes), image::ImageFormat::Png);
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_IMAGE_SIDE);
+    limits.max_image_height = Some(MAX_IMAGE_SIDE);
+    limits.max_alloc = Some(MAX_DECODE_ALLOC);
+    reader.limits(limits);
+    Ok(reader.decode().map_err(err)?.to_rgba8())
+}
+
+/// Reads a whole archive from `reader`: document, metadata, base image and assets.
+///
+/// # Errors
+/// When the archive is corrupt, a required part is missing, the version is newer than this
+/// build supports, an entry is over its size limit, or the parts disagree.
+pub fn read_from<R: Read + Seek>(reader: R) -> Result<Contents> {
+    let mut a = Archive::new(reader)?;
+    a.manifest()?;
+    let document = a.document()?;
+    let base_png = a.require(BASE, MAX_IMAGE_BYTES)?;
+    let base = decode_png(BASE, &base_png)?;
+    let expected = (document.canvas.width, document.canvas.height);
+    if base.dimensions() != expected {
+        return Err(FormatError::SizeMismatch {
+            found: base.dimensions(),
+            expected,
+        });
+    }
+    let mut assets = BTreeMap::new();
+    for hash in referenced_assets(&document) {
+        if !is_hash(hash) {
+            return Err(FormatError::BadAsset(hash.to_owned()));
+        }
+        let name = asset_name(hash);
+        let bytes = a.require(&name, MAX_IMAGE_BYTES)?;
+        if sha256_hex(&bytes) != hash {
+            return Err(FormatError::BadAsset(hash.to_owned()));
+        }
+        assets.insert(hash.to_owned(), bytes.into());
+    }
+    Ok(Contents {
+        document,
+        base: Arc::new(base),
+        base_png: base_png.into(),
+        assets,
+    })
+}
+
+/// Reads the `.scln` file at `path`; see [`read_from`].
+///
+/// # Errors
+/// See [`read_from`].
+pub fn read(path: &Path) -> Result<Contents> {
+    let file = File::open(path).map_err(io_err(path))?;
+    read_from(BufReader::new(file))
+}
+
+/// What the library indexes: everything but the pixels.
+#[derive(Debug, Clone)]
+pub struct Summary {
+    pub manifest: Manifest,
+    /// The document with its metadata; no bitmaps are decoded.
+    pub document: Document,
+}
+
+/// Reads the manifest, document and metadata of `path`, without decoding any image.
+///
+/// # Errors
+/// As [`read`], for those parts.
+pub fn read_summary(path: &Path) -> Result<Summary> {
+    let mut a = open(path)?;
+    let manifest = a.manifest()?;
+    let document = a.document()?;
+    Ok(Summary { manifest, document })
+}
+
+/// The bytes of `thumbnail.webp`, or `None` if the file has none.
+///
+/// # Errors
+/// When the archive is unreadable, too new, or the entry is over its size limit.
+pub fn read_thumbnail(path: &Path) -> Result<Option<Vec<u8>>> {
+    let mut a = open(path)?;
+    a.manifest()?;
+    a.read(THUMBNAIL, MAX_IMAGE_BYTES)
+}
+
+/// The current render (`flattened.png`), decoded.
+///
+/// # Errors
+/// When the archive is unreadable, too new, or the entry is missing or invalid.
+pub fn read_flattened(path: &Path) -> Result<RgbaImage> {
+    let mut a = open(path)?;
+    a.manifest()?;
+    let bytes = a.require(FLATTENED, MAX_IMAGE_BYTES)?;
+    decode_png(FLATTENED, &bytes)
+}
+
+/// Rewrites only `metadata.json` of `path` (tags, favourite…), copying every other entry
+/// unchanged, atomically. Returns the new metadata.
+///
+/// # Errors
+/// When the archive is unreadable or invalid, or writing fails; the file is then unchanged.
+pub fn update_metadata(path: &Path, change: impl FnOnce(&mut Metadata)) -> Result<Metadata> {
+    let mut a = open(path)?;
+    a.manifest()?;
+    // Validate the whole document so a broken file is never rewritten as if it were fine.
+    let mut meta = a.document()?.metadata;
+    change(&mut meta);
+    let meta_json = json(METADATA, &meta)?;
+    let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+    let mut wrote_meta = false;
+    for i in 0..a.zip.len() {
+        let entry = a.zip.by_index_raw(i)?;
+        if entry.name()? == METADATA {
+            drop(entry);
+            zip.start_file(
+                METADATA,
+                SimpleFileOptions::default().compression_method(CompressionMethod::Deflated),
+            )?;
+            zip.write_all(&meta_json)
+                .map_err(zip::result::ZipError::Io)?;
+            wrote_meta = true;
+        } else {
+            zip.raw_copy_file(entry)?;
+        }
+    }
+    debug_assert!(wrote_meta, "document() requires metadata.json");
+    let bytes = zip.finish()?.into_inner();
+    atomic::write_replace(path, |w| w.write_all(&bytes)).map_err(io_err(path))?;
+    Ok(meta)
+}
+
+#[cfg(test)]
+mod tests;
