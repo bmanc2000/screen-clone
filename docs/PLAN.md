@@ -12,8 +12,8 @@ coordinator updates [ARCHITECTURE.md](ARCHITECTURE.md) and the status table belo
 | --- | --- | --- |
 | M0 Skeleton | Done | `task test` and `task lint` pass locally and in CI |
 | M1 Capture | Done (manual multi-monitor checks pending) | A hotkey capture lands on the clipboard and in the library in under 1 s |
-| M2 Editor core | In progress | A capture can be annotated and exported |
-| M3 `.scln` and library | Not started | Reopening a capture restores every annotation as editable |
+| M2 Editor core | Done | A capture can be annotated and exported |
+| M3 `.scln` and library | In progress | Reopening a capture restores every annotation as editable |
 | M4 Full toolset | Not started | Every tool works in both themes |
 | M5 Polish | Not started | Snagit can be uninstalled |
 
@@ -159,9 +159,11 @@ Manual test checklist (run before closing M1; none of these can run in CI):
 - [x] Theme: dark and light from the design tokens, follow Windows
 - [x] Copy, Save as, Quick export
 - [x] `egui_kittest` tests for tool switching and undo
-- [ ] Independent code review; findings addressed
+- [x] Independent code review; findings addressed
 
 Notes:
+
+- 2026-12-19 (coordinator): two independent reviews. First: 9 findings (HiDPI zoom, silent loss of edits on new capture, text clipping, 4K redraw cost, highlight blending, crop snapping, edit-box font, capture race, font licence). Second, on the fixes: 7 more (uncommitted text, same-second names, failed auto-export, permanent capture exclusion, per-frame font copies, tile stretch, cache key). All fixed; CI green on PR #2.
 
 - 2026-12-19 (branch `m2-editor`): editor core built.
   - `sc-core::command`: `Command` is an enum (insert, remove, move, resize, restyle, replace,
