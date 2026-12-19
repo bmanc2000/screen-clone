@@ -8,9 +8,8 @@ use crate::{CaptureBackend, CaptureError, MonitorFrame, MonitorInfo, WindowInfo}
 /// Builder-style fake. The first monitor added is the primary one; ids count up from 0.
 #[derive(Debug, Clone, Default)]
 pub struct FakeBackend {
-    frames: Vec<MonitorFrame>,
-    /// Monitors that fail to capture, appended after the working ones.
-    failing: usize,
+    /// Monitors in enumeration order; `None` is one whose capture fails.
+    frames: Vec<Option<MonitorFrame>>,
     windows: Vec<WindowInfo>,
     cursor: Option<PxPoint>,
 }
@@ -30,24 +29,26 @@ impl FakeBackend {
     /// Adds a monitor showing `image`, which should be `rect`'s size.
     #[must_use]
     pub fn with_monitor_image(mut self, rect: PxRect, scale_factor: f32, image: RgbaImage) -> Self {
-        let id = u32::try_from(self.frames.len()).unwrap_or(u32::MAX);
-        self.frames.push(MonitorFrame {
+        let index = self.frames.len();
+        let id = u32::try_from(index).unwrap_or(u32::MAX);
+        self.frames.push(Some(MonitorFrame {
             monitor: MonitorInfo {
                 id,
+                index,
                 name: format!("Fake {id}"),
                 rect,
                 scale_factor,
                 is_primary: id == 0,
             },
             image,
-        });
+        }));
         self
     }
 
     /// Adds a monitor whose capture fails.
     #[must_use]
     pub fn with_failing_monitor(mut self) -> Self {
-        self.failing += 1;
+        self.frames.push(None);
         self
     }
 
@@ -84,18 +85,23 @@ impl FakeBackend {
 
 impl CaptureBackend for FakeBackend {
     fn monitors(&self) -> Result<Vec<MonitorInfo>, CaptureError> {
-        Ok(self.frames.iter().map(|f| f.monitor.clone()).collect())
-    }
-
-    fn capture_monitors(&self) -> Result<Vec<Result<MonitorFrame, CaptureError>>, CaptureError> {
-        let failures =
-            (0..self.failing).map(|i| Err(CaptureError::Backend(format!("fake failure {i}"))));
         Ok(self
             .frames
             .iter()
-            .cloned()
-            .map(Ok)
-            .chain(failures)
+            .flatten()
+            .map(|f| f.monitor.clone())
+            .collect())
+    }
+
+    fn capture_monitors(&self) -> Result<Vec<Result<MonitorFrame, CaptureError>>, CaptureError> {
+        Ok(self
+            .frames
+            .iter()
+            .enumerate()
+            .map(|(i, f)| {
+                f.clone()
+                    .ok_or_else(|| CaptureError::Backend(format!("fake failure {i}")))
+            })
             .collect())
     }
 
@@ -141,6 +147,11 @@ mod tests {
             .with_failing_monitor();
         let s = b.snapshot().unwrap();
         assert_eq!(s.frames().len(), 1);
+        assert_eq!(
+            s.frames()[0].monitor.index,
+            1,
+            "enumeration index survives skipping"
+        );
         assert_eq!(s.desktop(), PxRect::new(0, 0, 4, 4));
     }
 

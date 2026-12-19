@@ -32,6 +32,9 @@ pub fn bring_to_front(_window_title: &str) -> bool {
 pub struct MonitorInfo {
     /// Backend-specific identifier, stable while the monitor stays connected.
     pub id: u32,
+    /// Position in the OS monitor enumeration (`EnumDisplayMonitors` order on Windows), kept even
+    /// when other monitors fail to capture, so it still matches the UI toolkit's monitor list.
+    pub index: usize,
     /// Human-readable name, such as `DELL U2720Q`.
     pub name: String,
     /// Position and size in virtual-desktop pixels.

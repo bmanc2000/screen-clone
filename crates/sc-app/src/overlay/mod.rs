@@ -2,6 +2,7 @@
 //! frozen desktop. All decisions live in [`state::OverlayState`]; this module only draws it and
 //! feeds it input.
 
+pub mod slots;
 pub mod state;
 
 use eframe::egui::{
@@ -13,6 +14,7 @@ use sc_capture::{MonitorMapping, PxPoint, PxRect, Snapshot};
 
 pub use state::Outcome;
 
+use slots::{Slot, SlotState};
 use state::{Handle, Key, OverlayState, Tool, ToolbarAction};
 
 const ACCENT: Color32 = Color32::from_rgb(0x8B, 0x6C, 0xFF);
@@ -25,23 +27,8 @@ const GRAB_RADIUS_PT: f32 = 6.0;
 const MAG_RADIUS: i32 = 7;
 /// Size of one magnified pixel, in points.
 const MAG_CELL: f32 = 9.0;
-/// Frames an overlay window may take to land on its monitor before the capture is abandoned.
-const VERIFY_FRAMES: u32 = 90;
-/// Allowed difference, in pixels, between a window's measured and expected monitor bounds
-/// (points-to-pixels rounding at fractional scales).
-const VERIFY_TOLERANCE: u32 = 2;
 /// Times to retry taking keyboard focus for the overlay.
 const FOCUS_ATTEMPTS: u32 = 5;
-
-/// One overlay window, created with `with_monitor(slot index)`.
-#[derive(Debug, Clone, Copy)]
-struct Slot {
-    /// The snapshot frame this window shows. Starts equal to the slot index and is corrected if
-    /// the window turns out to cover a different monitor.
-    frame: usize,
-    verified: bool,
-    frames_waited: u32,
-}
 
 /// A running capture overlay.
 pub struct Overlay {
@@ -124,27 +111,26 @@ impl Overlay {
                     )
                 })
                 .collect();
-            self.slots = (0..self.textures.len())
-                .map(|frame| Slot {
-                    frame,
-                    verified: false,
-                    frames_waited: 0,
-                })
-                .collect();
+            self.slots =
+                slots::initial_slots(self.snapshot.frames().iter().map(|f| f.monitor.index));
+            // Ctrl +/- would change the points-to-pixels scale under the user's selection.
+            ctx.options_mut(|o| o.zoom_with_keyboard = false);
         }
         for slot in 0..self.slots.len() {
+            if self.slots[slot].state == SlotState::Closed {
+                continue; // Not showing a viewport this frame closes its window.
+            }
             let id = ViewportId::from_hash_of(("screen-clone-overlay", self.session, slot));
-            // `with_monitor` makes the window borderless fullscreen on winit's monitor `slot`.
-            // winit and xcap both list monitors with EnumDisplayMonitors, so the orders should
-            // agree; `verify_slot` checks this and re-matches by position if they do not.
+            // `with_monitor` makes the window borderless fullscreen on the toolkit's monitor with
+            // the frame's enumeration index; `verify_slot` checks where it really landed.
             let builder = ViewportBuilder::default()
                 .with_title(self.window_title(slot))
                 .with_decorations(false)
                 .with_resizable(false)
                 .with_taskbar(false)
                 .with_window_level(WindowLevel::AlwaysOnTop)
-                .with_active(slot == self.home)
-                .with_monitor(slot);
+                .with_active(self.slots[slot].frame == self.home)
+                .with_monitor(self.slots[slot].monitor_index);
             ctx.show_viewport_immediate(id, builder, |ui, _class| {
                 self.monitor_ui(ui, slot);
             });
@@ -161,22 +147,25 @@ impl Overlay {
     fn monitor_ui(&mut self, ui: &mut egui::Ui, slot: usize) {
         let ctx = ui.ctx().clone();
         self.verify_slot(&ctx, slot);
+        if !self.slots[slot].is_showing() {
+            // Paint nothing until the window is known to be on the right monitor.
+            if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                self.state.key(Key::Escape, false);
+            }
+            return;
+        }
         let index = self.slots[slot].frame;
         let monitor = self.snapshot.frames()[index].monitor.rect;
         let screen = ctx.content_rect();
         let map = MonitorMapping::new(monitor, screen.width());
-        let is_home = index == self.home;
-        if is_home && self.slots[slot].verified {
+        let is_home = index == self.home_frame();
+        if is_home {
             self.ensure_focus(&ctx, slot);
         }
 
         // Toolbar first, so its rectangle is known when deciding who gets a click.
         let toolbar_rect = is_home.then(|| self.toolbar(&ctx, screen));
-        if self.slots[slot].verified {
-            self.handle_input(&ctx, &map, toolbar_rect);
-        } else if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-            self.state.key(Key::Escape, false);
-        }
+        self.handle_input(&ctx, &map, toolbar_rect);
 
         let painter = ui.painter();
         painter.image(
@@ -189,51 +178,68 @@ impl Overlay {
         self.paint_magnifier(painter, &map, screen);
     }
 
-    /// Checks that slot's window really covers the monitor whose frame it shows, re-matching by
-    /// position if winit and xcap ordered monitors differently. Gives up (cancelling the capture)
-    /// if a window never lands on any captured monitor, e.g. when winit sees fewer monitors.
+    /// Checks that a slot's window really covers the monitor whose frame it shows (see
+    /// [`slots`]). A window that matches no free frame is closed; if every window closes, the
+    /// capture is cancelled.
     fn verify_slot(&mut self, ctx: &egui::Context, slot: usize) {
-        if self.slots[slot].verified {
+        if !matches!(self.slots[slot].state, SlotState::Pending { .. }) {
             return;
         }
-        let ppp = ctx.pixels_per_point();
-        let measured = ctx.input(|i| i.viewport().inner_rect).map(|r| {
-            #[allow(clippy::cast_possible_truncation)]
-            let px = |v: f32| (v * ppp).round() as i32;
-            PxRect::from_edges(px(r.min.x), px(r.min.y), px(r.max.x), px(r.max.y))
+        // Native scale, not `pixels_per_point`, which includes egui's zoom factor.
+        let measured = ctx.input(|i| {
+            let ppp = i.viewport().native_pixels_per_point?;
+            i.viewport().inner_rect.map(|r| {
+                #[allow(clippy::cast_possible_truncation)]
+                let px = |v: f32| (v * ppp).round() as i32;
+                PxRect::from_edges(px(r.min.x), px(r.min.y), px(r.max.x), px(r.max.y))
+            })
         });
-        let frames = self.snapshot.frames();
-        let expected = frames[self.slots[slot].frame].monitor.rect;
-        let s = &mut self.slots[slot];
-        match measured {
-            Some(m) if m.approx_eq(&expected, VERIFY_TOLERANCE) => s.verified = true,
-            Some(m) => {
-                if let Some(j) = frames
-                    .iter()
-                    .position(|f| f.monitor.rect.approx_eq(&m, VERIFY_TOLERANCE))
-                {
-                    tracing::info!(slot, frame = j, "overlay window re-matched to its monitor");
-                    s.frame = j;
-                    s.verified = true;
+        let rects: Vec<PxRect> = self
+            .snapshot
+            .frames()
+            .iter()
+            .map(|f| f.monitor.rect)
+            .collect();
+        let before = self.slots[slot].frame;
+        match slots::verify(&mut self.slots, slot, measured, &rects) {
+            SlotState::Showing => {
+                let frame = self.slots[slot].frame;
+                if frame != before {
+                    tracing::info!(slot, frame, "overlay window re-matched to its monitor");
                 }
             }
-            None => {}
+            SlotState::Closed => {
+                tracing::warn!(
+                    slot,
+                    ?measured,
+                    expected = ?rects[before],
+                    "an overlay window did not land on a free captured monitor; closing it"
+                );
+                if self.slots.iter().all(|s| s.state == SlotState::Closed) {
+                    tracing::error!(
+                        "no overlay window reached its monitor; cancelling the capture"
+                    );
+                    self.state.key(Key::Escape, false);
+                }
+            }
+            SlotState::Pending { .. } => ctx.request_repaint(),
         }
-        if s.verified {
-            return;
+    }
+
+    /// The frame whose window carries the toolbar and keyboard focus: the monitor under the
+    /// cursor if its window is showing, otherwise the first showing one.
+    fn home_frame(&self) -> usize {
+        if self
+            .slots
+            .iter()
+            .any(|s| s.is_showing() && s.frame == self.home)
+        {
+            return self.home;
         }
-        s.frames_waited += 1;
-        if s.frames_waited > VERIFY_FRAMES {
-            tracing::error!(
-                slot,
-                ?measured,
-                ?expected,
-                "an overlay window did not land on a captured monitor; cancelling"
-            );
-            self.state.key(Key::Escape, false);
-        } else {
-            ctx.request_repaint();
-        }
+        self.slots
+            .iter()
+            .find(|s| s.is_showing())
+            .map_or(self.home, |s| s.frame)
     }
 
     /// Makes sure the home overlay has keyboard focus. After a delayed capture Windows' foreground

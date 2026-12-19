@@ -121,6 +121,16 @@ Notes:
 - 2026-12-19: Freeze timing on the dev machine: monitor pixels 57 ms, window list and cursor 4 ms
   (10 windows). Window enumeration stays on the UI thread for now because the overlay needs it
   immediately; revisit if it shows up in profiles on busier desktops.
+- 2026-12-19 (second review): each captured frame keeps its OS enumeration index
+  (`MonitorInfo::index`), and its overlay window opens on that toolkit monitor, so a skipped
+  monitor no longer shifts the others. Window-to-frame matching is a pure, tested function
+  (`overlay/slots.rs`): a window keeps its frame if its measured bounds match, otherwise takes
+  the free frame it does cover, and no frame is shown twice. A window that matches no free frame
+  within 90 frames is closed (the capture is cancelled only if every window closes); unverified
+  windows paint nothing. Bounds use `native_pixels_per_point` and keyboard zoom is off. Renaming
+  the temp file over the reserved name retries 5 times, 50 ms apart, then reserves the next free
+  name (up to 3 names) before failing, because Explorer, antivirus or OneDrive can briefly hold
+  the empty placeholder. Temp files get the Windows hidden attribute.
 
 Manual test checklist (run before closing M1; none of these can run in CI):
 

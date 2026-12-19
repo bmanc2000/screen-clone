@@ -7,6 +7,7 @@ use std::io::{self, BufWriter};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Sender, channel};
+use std::time::Duration;
 
 use anyhow::{Context as _, Result};
 use image::ImageEncoder as _;
@@ -55,13 +56,22 @@ fn reserve_path(dir: &Path, stem: &str) -> Result<PathBuf> {
     anyhow::bail!("no free file name for {stem} in {}", dir.display())
 }
 
-/// A temporary file in `dir` with a name no other save is using.
+/// A temporary file in `dir` with a name no other save is using. It is marked hidden on Windows
+/// (a leading dot alone does not hide files there).
 fn create_temp(dir: &Path, stem: &str) -> Result<(PathBuf, File)> {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     loop {
         let n = COUNTER.fetch_add(1, Ordering::Relaxed);
         let path = dir.join(format!(".{stem}.{}-{n}.png.part", std::process::id()));
-        match OpenOptions::new().write(true).create_new(true).open(&path) {
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt as _;
+            const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
+            options.attributes(FILE_ATTRIBUTE_HIDDEN);
+        }
+        match options.open(&path) {
             Ok(f) => return Ok((path, f)),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
             Err(e) => return Err(e).with_context(|| format!("creating {}", path.display())),
@@ -69,40 +79,80 @@ fn create_temp(dir: &Path, stem: &str) -> Result<(PathBuf, File)> {
     }
 }
 
+/// Renames attempts per reserved name, and the pause between them.
+const RENAME_ATTEMPTS: u32 = 5;
+const RENAME_BACKOFF: Duration = Duration::from_millis(50);
+/// Reserved names to try before giving up.
+const NAME_ATTEMPTS: u32 = 3;
+
+/// Moves the finished `tmp` file over the empty reservation `reserved`. Explorer, antivirus or a
+/// sync client may briefly hold the new empty file open, so each rename is retried with a short
+/// backoff, and if a name stays locked the next free name is reserved instead.
+fn move_into_place(tmp: &Path, dir: &Path, stem: &str, mut reserved: PathBuf) -> Result<PathBuf> {
+    let mut last_err = None;
+    for name_attempt in 1..=NAME_ATTEMPTS {
+        for attempt in 1..=RENAME_ATTEMPTS {
+            match std::fs::rename(tmp, &reserved) {
+                Ok(()) => return Ok(reserved),
+                Err(e) => {
+                    tracing::debug!(attempt, path = %reserved.display(), error = %e, "rename failed");
+                    last_err = Some(e);
+                    if attempt < RENAME_ATTEMPTS {
+                        std::thread::sleep(RENAME_BACKOFF);
+                    }
+                }
+            }
+        }
+        if name_attempt == NAME_ATTEMPTS {
+            break;
+        }
+        // Reserve the next name while the stuck one still exists, so it is skipped, then drop
+        // the stuck reservation if we can.
+        let next = reserve_path(dir, stem)?;
+        if let Err(e) = std::fs::remove_file(&reserved) {
+            tracing::warn!(path = %reserved.display(), error = %e, "could not remove a locked placeholder");
+        }
+        reserved = next;
+    }
+    let _ = std::fs::remove_file(&reserved);
+    Err(last_err.unwrap_or_else(|| io::Error::other("rename failed")))
+        .with_context(|| format!("moving {} into place", tmp.display()))
+}
+
 /// Writes `img` as a PNG into `dir`, named after `t`. The final name is reserved first; the image
 /// is written to a unique temporary file in the same folder and then renamed over the (empty)
-/// reservation, so the PNG appears complete. On failure both files are removed.
+/// reservation, so the PNG appears complete. On failure the files are removed.
 pub fn save_png(img: &RgbaImage, dir: &Path, t: &jiff::civil::DateTime) -> Result<PathBuf> {
     let stem = file_stem(t);
-    let path = reserve_path(dir, &stem)?;
-    let result = (|| -> Result<()> {
-        let (tmp, file) = create_temp(dir, &stem)?;
-        let written = (|| -> Result<()> {
-            let mut w = BufWriter::new(file);
-            PngEncoder::new(&mut w)
-                .write_image(
-                    img.as_raw(),
-                    img.width(),
-                    img.height(),
-                    image::ExtendedColorType::Rgba8,
-                )
-                .with_context(|| format!("encoding {}", tmp.display()))?;
-            w.into_inner()
-                .map_err(io::IntoInnerError::into_error)
-                .and_then(|f| f.sync_all())
-                .with_context(|| format!("writing {}", tmp.display()))?;
-            std::fs::rename(&tmp, &path).with_context(|| format!("renaming to {}", path.display()))
-        })();
-        if written.is_err() {
-            let _ = std::fs::remove_file(&tmp);
+    let reserved = reserve_path(dir, &stem)?;
+    let (tmp, file) = match create_temp(dir, &stem) {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = std::fs::remove_file(&reserved);
+            return Err(e);
         }
-        written
+    };
+    let written = (|| -> Result<()> {
+        let mut w = BufWriter::new(file);
+        PngEncoder::new(&mut w)
+            .write_image(
+                img.as_raw(),
+                img.width(),
+                img.height(),
+                image::ExtendedColorType::Rgba8,
+            )
+            .with_context(|| format!("encoding {}", tmp.display()))?;
+        w.into_inner()
+            .map_err(io::IntoInnerError::into_error)
+            .and_then(|f| f.sync_all())
+            .with_context(|| format!("writing {}", tmp.display()))
     })();
-    if let Err(e) = result {
-        let _ = std::fs::remove_file(&path);
-        return Err(e);
+    let result = written.and_then(|()| move_into_place(&tmp, dir, &stem, reserved.clone()));
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        let _ = std::fs::remove_file(&reserved);
     }
-    Ok(path)
+    result
 }
 
 /// A capture waiting to be copied and saved.
@@ -272,6 +322,28 @@ mod tests {
         let out = opaque_for_clipboard(&img);
         assert_eq!(out.get_pixel(0, 0).0, [200, 100, 50, 255]);
         assert_eq!(out.get_pixel(1, 0).0, [0, 0, 0, 255]);
+    }
+
+    /// A placeholder held open without delete sharing (as an indexer might) cannot be renamed
+    /// over, so the save retries and then moves to the next name.
+    #[cfg(windows)]
+    #[test]
+    fn locked_placeholder_falls_back_to_the_next_name() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        let dir = TempDir::new("locked");
+        let stem = file_stem(&t());
+        let reserved = reserve_path(&dir.0, &stem).unwrap();
+        let lock = OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&reserved)
+            .unwrap();
+        let (tmp, file) = create_temp(&dir.0, &stem).unwrap();
+        drop(file);
+        let path = move_into_place(&tmp, &dir.0, &stem, reserved).unwrap();
+        assert_eq!(path.file_name().unwrap(), "2026-03-07_09-05-02_2.png");
+        assert!(!tmp.exists());
+        drop(lock);
     }
 
     #[test]

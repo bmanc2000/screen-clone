@@ -27,7 +27,7 @@ fn err(e: impl std::fmt::Display) -> CaptureError {
     CaptureError::Backend(e.to_string())
 }
 
-fn monitor_info(m: &xcap::Monitor) -> Result<MonitorInfo, xcap::XCapError> {
+fn monitor_info(index: usize, m: &xcap::Monitor) -> Result<MonitorInfo, xcap::XCapError> {
     let name = m
         .friendly_name()
         .ok()
@@ -35,6 +35,7 @@ fn monitor_info(m: &xcap::Monitor) -> Result<MonitorInfo, xcap::XCapError> {
         .map_or_else(|| m.name(), Ok)?;
     Ok(MonitorInfo {
         id: m.id()?,
+        index,
         name,
         rect: PxRect::new(m.x()?, m.y()?, m.width()?, m.height()?),
         scale_factor: m.scale_factor()?,
@@ -47,7 +48,8 @@ impl CaptureBackend for WindowsBackend {
         xcap::Monitor::all()
             .map_err(err)?
             .iter()
-            .map(|m| monitor_info(m).map_err(err))
+            .enumerate()
+            .map(|(i, m)| monitor_info(i, m).map_err(err))
             .collect()
     }
 
@@ -56,8 +58,9 @@ impl CaptureBackend for WindowsBackend {
         Ok(xcap::Monitor::all()
             .map_err(err)?
             .iter()
-            .map(|m| {
-                let monitor = monitor_info(m).map_err(err)?;
+            .enumerate()
+            .map(|(i, m)| {
+                let monitor = monitor_info(i, m).map_err(err)?;
                 let image = m.capture_image().map_err(err)?;
                 Ok(MonitorFrame { monitor, image })
             })
