@@ -228,7 +228,7 @@ impl LibraryWindow {
         let (rect, resp) = ui.allocate_exact_size(vec2(w, 38.0), Sense::click());
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "New capture"));
         let fill = if resp.hovered() {
-            t.accent.gamma_multiply(0.85)
+            t.accent_hover()
         } else {
             t.accent
         };
@@ -236,19 +236,19 @@ impl LibraryWindow {
         let label = ui.painter().layout_no_wrap(
             "New capture".into(),
             egui::FontId::proportional(14.0),
-            Color32::WHITE,
+            t.on_accent,
         );
         let x = rect.center().x - f32::midpoint(label.size().x, 24.0);
         paint_icon(
             ui.painter(),
             Rect::from_center_size(pos2(x + 8.0, rect.center().y), vec2(16.0, 16.0)),
             Icon::Capture,
-            Color32::WHITE,
+            t.on_accent,
         );
         ui.painter().galley(
             pos2(x + 24.0, rect.center().y - label.size().y / 2.0),
             label,
-            Color32::WHITE,
+            t.on_accent,
         );
         if resp.clicked() {
             actions.push(LibraryAction::NewCapture);
@@ -531,7 +531,7 @@ impl LibraryWindow {
                 tex.id(),
                 contain(rect.shrink(4.0), aspect),
                 Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
-                Color32::WHITE,
+                Color32::WHITE, // colour-ok: image tint meaning "no tint"
             );
         }
         ui.painter().rect_stroke(

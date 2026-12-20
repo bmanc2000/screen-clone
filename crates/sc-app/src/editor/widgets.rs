@@ -65,7 +65,7 @@ pub fn paint_icon(painter: &egui::Painter, r: Rect, icon: Icon, color: Color32) 
         Icon::Select => {
             painter.add(Shape::convex_polygon(
                 vec![p(4.0, 2.0), p(12.0, 9.0), p(8.5, 9.5), p(6.5, 13.5)],
-                Color32::TRANSPARENT,
+                Color32::TRANSPARENT, // colour-ok: no fill
                 st,
             ));
         }
@@ -317,13 +317,13 @@ pub fn icon_button(ui: &mut Ui, icon: Icon, label: &str, size: f32, selected: bo
         } else if resp.hovered() && ui.is_enabled() {
             t.surface_2
         } else {
-            Color32::TRANSPARENT
+            Color32::TRANSPARENT // colour-ok: no fill
         };
         ui.painter().rect_filled(rect, CornerRadius::same(8), fill);
         let color = if !ui.is_enabled() {
             t.text_muted.gamma_multiply(0.5)
         } else if selected {
-            t.accent
+            t.accent_text
         } else {
             t.text
         };
@@ -343,15 +343,15 @@ pub fn icon_text_button(ui: &mut Ui, icon: Icon, label: &str, primary: bool) -> 
     if ui.is_rect_visible(rect) {
         let (fill, fg) = if primary {
             let f = if resp.hovered() {
-                t.accent.gamma_multiply(0.85)
+                t.accent_hover()
             } else {
                 t.accent
             };
-            (f, Color32::WHITE)
+            (f, t.on_accent)
         } else if resp.hovered() {
             (t.surface_2, t.text)
         } else {
-            (Color32::TRANSPARENT, t.text)
+            (Color32::TRANSPARENT, t.text) // colour-ok: no fill
         };
         ui.painter().rect_filled(rect, CornerRadius::same(6), fill);
         let icon_rect =
@@ -426,11 +426,11 @@ pub fn toggle(ui: &mut Ui, label: &str, on: &mut bool) -> bool {
         *on = !*on;
     }
     let how_on = ui.ctx().animate_bool_responsive(resp.id, *on);
-    let fill = if *on { t.accent } else { t.border };
+    let fill = if *on { t.accent } else { t.control_off };
     ui.painter().rect_filled(rect, CornerRadius::same(10), fill);
     let x = egui::lerp(rect.left() + 10.0..=rect.right() - 10.0, how_on);
     ui.painter()
-        .circle_filled(pos2(x, rect.center().y), 7.0, Color32::WHITE);
+        .circle_filled(pos2(x, rect.center().y), 7.0, t.handle_fill);
     resp.clicked()
 }
 

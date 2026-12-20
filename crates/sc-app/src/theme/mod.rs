@@ -2,17 +2,52 @@
 
 use eframe::egui::{self, Color32, CornerRadius, Stroke, Theme, ThemePreference, Visuals};
 
-/// One theme's design tokens.
+mod components;
+#[cfg(test)]
+mod tests;
+
+pub use components::{floating_frame, hint, muted, paint_pill, panel_frame, section_header};
+
+/// One theme's design tokens, named by role. Colours that get drawn on a fill have an `on_`
+/// partner chosen to be readable on it; `tests.rs` checks every such pair.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Tokens {
+    /// The window background behind panels.
     pub bg: Color32,
+    /// Panels, windows and floating toolbars.
     pub surface: Color32,
+    /// Inputs, buttons and hovered rows.
     pub surface_2: Color32,
+    /// Hairlines and panel outlines (decoration, not a control's only boundary).
     pub border: Color32,
     pub text: Color32,
+    /// Secondary and hint text.
     pub text_muted: Color32,
     pub accent: Color32,
+    /// The accent as text or an icon on a pale accent tint (selected rows and buttons).
+    pub accent_text: Color32,
+    /// Text and icons on a solid `accent` fill.
+    pub on_accent: Color32,
     pub danger: Color32,
+    /// Text and icons on a solid `danger` fill.
+    #[allow(dead_code)] // part of the pair set; no solid danger button exists yet
+    pub on_danger: Color32,
+    /// Keyboard-focus and selection outline.
+    pub focus: Color32,
+    /// Dim over the canvas outside a crop.
+    pub scrim: Color32,
+    /// Lines and handles drawn on top of `scrim` (and so on the image).
+    pub on_scrim: Color32,
+    /// The lighter dim over the frozen desktop in the capture overlay.
+    pub backdrop: Color32,
+    /// Fill of selection handles and toggle knobs (outlined with `accent`).
+    pub handle_fill: Color32,
+    /// An "off" toggle's track, which the knob must stand out from.
+    pub control_off: Color32,
+    /// The drop shadow under the canvas image.
+    pub shadow: Color32,
+    /// Pixel-grid lines over the magnifier's zoomed image.
+    pub grid_line: Color32,
 }
 
 const fn hex(v: u32) -> Color32 {
@@ -28,7 +63,18 @@ pub const DARK: Tokens = Tokens {
     text: hex(0xE7_E9EE),
     text_muted: hex(0x9A_A3B2),
     accent: hex(0x8B_6CFF),
+    accent_text: hex(0xAA_98FF),
+    on_accent: hex(0x0F_1115),
     danger: hex(0xF2_5C5C),
+    on_danger: hex(0x0F_1115),
+    focus: hex(0x8B_6CFF),
+    scrim: Color32::from_black_alpha(140),
+    on_scrim: Color32::WHITE,
+    backdrop: Color32::from_black_alpha(110),
+    handle_fill: Color32::WHITE,
+    control_off: hex(0x6B_7487),
+    shadow: Color32::from_black_alpha(140),
+    grid_line: Color32::from_rgba_premultiplied(40, 40, 40, 40),
 };
 
 pub const LIGHT: Tokens = Tokens {
@@ -39,8 +85,27 @@ pub const LIGHT: Tokens = Tokens {
     text: hex(0x14_171F),
     text_muted: hex(0x5B_6474),
     accent: hex(0x62_46EA),
-    danger: hex(0xD9_3C3C),
+    accent_text: hex(0x53_38D0),
+    on_accent: hex(0xFF_FFFF),
+    danger: hex(0xC9_3232),
+    on_danger: hex(0xFF_FFFF),
+    focus: hex(0x62_46EA),
+    scrim: Color32::from_black_alpha(140),
+    on_scrim: Color32::WHITE,
+    backdrop: Color32::from_black_alpha(110),
+    handle_fill: Color32::WHITE,
+    control_off: hex(0x7A_8394),
+    shadow: Color32::from_black_alpha(50),
+    grid_line: Color32::from_rgba_premultiplied(40, 40, 40, 40),
 };
+
+impl Tokens {
+    /// A solid accent fill under the pointer: nudged away from the panel so `on_accent` keeps
+    /// its contrast (lighter in the dark theme, darker in the light one).
+    pub fn accent_hover(&self) -> Color32 {
+        mix(self.accent, self.text, 0.12)
+    }
+}
 
 pub fn tokens(theme: Theme) -> &'static Tokens {
     match theme {
@@ -79,10 +144,12 @@ pub fn visuals(theme: Theme) -> Visuals {
     v.extreme_bg_color = t.bg;
     v.faint_bg_color = t.surface_2;
     v.text_edit_bg_color = Some(t.surface_2);
-    v.hyperlink_color = t.accent;
+    v.hyperlink_color = t.accent_text;
     v.error_fg_color = t.danger;
     v.selection.bg_fill = t.accent.gamma_multiply(0.45);
-    v.selection.stroke = Stroke::new(1.0, t.accent);
+    // egui draws a selected label's text in `selection.stroke`, on the accent tint: it must be
+    // body text, not `focus` (that gave 2.4:1 on the capture bar's selected "Region").
+    v.selection.stroke = Stroke::new(1.0, t.text);
     v.window_corner_radius = CornerRadius::same(8);
     v.menu_corner_radius = radius;
 
@@ -126,6 +193,15 @@ pub fn install(ctx: &egui::Context) {
     ctx.set_visuals_of(Theme::Dark, visuals(Theme::Dark));
     ctx.set_visuals_of(Theme::Light, visuals(Theme::Light));
     ctx.set_theme(ThemePreference::System);
+}
+
+/// Applies a fixed scheme to `ui` and everything inside it, whatever the app's theme, and returns
+/// its tokens. Any surface that paints its own fill (the capture overlay's toolbar, say) must
+/// call this and take every colour inside it from the returned tokens, so its fill, text and
+/// widgets always come from one scheme.
+pub fn scoped(ui: &mut egui::Ui, theme: Theme) -> &'static Tokens {
+    ui.set_visuals(visuals(theme));
+    tokens(theme)
 }
 
 /// What the top bar's theme button cycles through.
@@ -190,52 +266,5 @@ pub fn save_preference(p: ThemePreference) {
         });
     if let Err(e) = spawned {
         tracing::warn!(error = %e, "could not save the theme");
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn tokens_match_the_architecture_doc() {
-        assert_eq!(DARK.bg, Color32::from_rgb(0x0F, 0x11, 0x15));
-        assert_eq!(LIGHT.accent, Color32::from_rgb(0x62, 0x46, 0xEA));
-    }
-
-    #[test]
-    fn visuals_use_the_tokens() {
-        let d = visuals(Theme::Dark);
-        assert!(d.dark_mode);
-        assert_eq!(d.panel_fill, DARK.surface);
-        let l = visuals(Theme::Light);
-        assert!(!l.dark_mode);
-        assert_eq!(l.extreme_bg_color, LIGHT.bg);
-    }
-
-    #[test]
-    fn preference_names_round_trip() {
-        for p in [
-            ThemePreference::System,
-            ThemePreference::Dark,
-            ThemePreference::Light,
-        ] {
-            assert_eq!(parse_preference(preference_name(p)), Some(p));
-        }
-        assert_eq!(parse_preference("dark\n"), Some(ThemePreference::Dark));
-        assert_eq!(parse_preference("purple"), None);
-    }
-
-    #[test]
-    fn preference_cycle_visits_all_three() {
-        let mut p = ThemePreference::System;
-        let mut seen = vec![p];
-        for _ in 0..2 {
-            p = next_preference(p);
-            seen.push(p);
-        }
-        assert_eq!(next_preference(p), ThemePreference::System);
-        assert_eq!(seen.len(), 3);
-        assert_ne!(seen[1], seen[2]);
     }
 }

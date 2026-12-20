@@ -208,20 +208,70 @@ assets/<sha256>.png   cursor and any other bitmap object
 
 ## UI
 
-- egui via eframe (wgpu). A custom `Theme` maps the design tokens below onto `egui::Visuals`.
+- egui via eframe (wgpu). The design system below maps tokens onto `egui::Visuals`.
 - Editor: tool rail (56 px), canvas, properties panel (280 px), filmstrip (96 px).
 - Library: filter sidebar (248 px), grid/list, details panel (312 px).
 
-| Token | Dark | Light |
-| --- | --- | --- |
-| bg | #0F1115 | #F6F7F9 |
-| surface | #171A21 | #FFFFFF |
-| surface-2 | #1F232C | #EEF0F4 |
-| border | #2A2F3A | #E2E5EA |
-| text | #E7E9EE | #14171F |
-| text-muted | #9AA3B2 | #5B6474 |
-| accent | #8B6CFF | #6246EA |
-| danger | #F25C5C | #D93C3C |
+## Design system
+
+All UI colour comes from `crates/sc-app/src/theme/` (`mod.rs` tokens and egui visuals,
+`components.rs` shared pieces, `tests.rs` enforcement). A capture-bar bug (pale text on pale
+buttons) came from a panel that painted a hardcoded dark fill while its buttons used the app's
+light visuals; this system exists so that cannot recur.
+
+Tokens are named by role, never by hue. Annotation colours (the default styles in `sc-core`) are
+document content, not UI, and are not tokens.
+
+| Token | Role | Dark | Light |
+| --- | --- | --- | --- |
+| bg | window background | #0F1115 | #F6F7F9 |
+| surface | panels, windows, floating bars | #171A21 | #FFFFFF |
+| surface_2 | inputs, buttons, hovered rows | #1F232C | #EEF0F4 |
+| border | hairlines | #2A2F3A | #E2E5EA |
+| text | body text | #E7E9EE | #14171F |
+| text_muted | secondary and hint text | #9AA3B2 | #5B6474 |
+| accent | solid accent fills, outlines | #8B6CFF | #6246EA |
+| accent_text | accent as text on a pale accent tint | #AA98FF | #5338D0 |
+| on_accent | text and icons on `accent` | #0F1115 | #FFFFFF |
+| danger | errors | #F25C5C | #C93232 |
+| on_danger | text and icons on `danger` | #0F1115 | #FFFFFF |
+| focus | focus and selection ring | #8B6CFF | #6246EA |
+| scrim | dim outside a crop | black 55% | black 55% |
+| on_scrim | lines drawn over the scrim | #FFFFFF | #FFFFFF |
+| backdrop | dim over the frozen desktop (capture overlay) | black 43% | black 43% |
+| handle_fill | handle and toggle-knob fill | #FFFFFF | #FFFFFF |
+| control_off | an off toggle's track | #6B7487 | #7A8394 |
+| shadow | shadow under the canvas image | black 55% | black 20% |
+| grid_line | magnifier pixel grid | white 16% | white 16% |
+
+`Tokens::accent_hover()` derives the hovered solid-accent fill (the accent mixed 12% towards
+`text`), so `on_accent` keeps its contrast in both themes.
+
+**On-pairs.** A colour drawn on a solid fill has an `on_` partner: `on_accent` on `accent`,
+`on_danger` on `danger`, `on_scrim` on `scrim` (over white or black). `text` and `text_muted`
+go on `bg`, `surface` and `surface_2`; `accent_text` on accent tints of those; `handle_fill`
+against `accent` and `control_off`.
+
+**Schemes.** `theme::scoped(ui, Theme::Dark)` sets the visuals of a region to a fixed theme and
+returns its tokens. The capture overlay always uses the dark scheme this way. Any surface that
+paints its own fill must be scoped like this, and take every colour in it from the returned
+tokens.
+
+**Components** (`theme/components.rs`): `floating_frame` (toolbar and popover card),
+`panel_frame` (side panels), `paint_pill` (info label background), `muted`, `hint`,
+`section_header`. Each takes the tokens to draw with.
+
+**Rules**
+
+1. No raw colours in UI code. `theme::tests::ui_code_has_no_raw_colours` fails on
+   `Color32::from_*` or a named `Color32::` constant anywhere under `sc-app/src` except the theme
+   module and test files. A genuine exception carries a trailing `// colour-ok: <reason>`
+   (used for "no tint" image multipliers, `TRANSPARENT` no-fill, and converting document colours).
+2. A surface that sets its own fill uses a scheme (above).
+3. Every pair is contrast-tested: `every_defined_pair_meets_wcag_aa_in_both_themes` checks text
+   at 4.5:1, muted text and non-text UI (focus ring, handles, toggle track and knob) at 3:1.
+4. To add a token: add the field to `Tokens` with a role comment, give it a value in `DARK` and
+   `LIGHT`, add its pairs to the contrast test, and add a row above.
 
 ## Tooling
 
@@ -298,3 +348,4 @@ assets/<sha256>.png   cursor and any other bitmap object
 | 2026-12-20 | An editor layer wider than the GPU texture limit is drawn downscaled, never dropped; the effects preview likewise | A dropped layer would hide every blur on the canvas |
 | 2026-12-20 | Presets save through one serialised writer that writes only the newest JSON per path, via `atomic::write_replace`; egui sliders and drag values use `SliderClamping::Edits` / `clamp_existing_to_range(false)` and act only when changed | Overlapping saves could truncate `presets.json`; clamping an existing value to a UI range rewrote documents just by opening a window or selecting an object |
 | 2026-12-20 | `Patches` is keyed by redaction parameters only, not base identity | Sound because each base image owns one cache; a caller that swaps the base must make a new one (commented in `redact.rs`) |
+| 2026-12-20 | Colours are semantic tokens with `on_` pairs, fixed-scheme regions use `theme::scoped`, and a test bans raw `Color32` literals in UI code | A hardcoded dark panel with light-theme buttons made unreadable text; contrast is now tested per pair, in both themes |

@@ -1,6 +1,6 @@
 //! Icons for the M4 tools and the layers panel, drawn like those in `widgets` (16 × 16 grid).
 
-use eframe::egui::{self, Color32, CornerRadius, Pos2, Rect, Shape, Stroke, StrokeKind, vec2};
+use eframe::egui::{self, CornerRadius, Pos2, Rect, Shape, Stroke, StrokeKind, vec2};
 
 use super::widgets::Icon;
 
@@ -106,7 +106,11 @@ pub fn paint(painter: &egui::Painter, o: Pos2, s: f32, st: Stroke, icon: Icon) {
             line(vec![p(5.0, 14.0), p(14.0, 14.0), p(14.0, 5.0)]);
         }
         _ => {
-            painter.circle_stroke(p(8.0, 8.0), 5.0 * s, Stroke::new(st.width, Color32::GRAY));
+            painter.circle_stroke(
+                p(8.0, 8.0),
+                5.0 * s,
+                Stroke::new(st.width, color.gamma_multiply(0.5)),
+            );
         }
     }
 }

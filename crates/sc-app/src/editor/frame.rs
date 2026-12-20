@@ -368,7 +368,7 @@ impl FramePreview {
             self.texture.id(),
             Rect::from_min_size(min, vec2(w, h) * per_px),
             Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)),
-            Color32::WHITE,
+            Color32::WHITE, // colour-ok: image tint meaning "no tint"
         );
     }
 }

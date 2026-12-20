@@ -1,8 +1,7 @@
 //! Painting helpers: thumbnails, chips, buttons, cards and list rows.
 
 use eframe::egui::{
-    self, Color32, CornerRadius, Rect, RichText, Sense, Stroke, StrokeKind, TextureHandle, Ui,
-    pos2, vec2,
+    self, Color32, CornerRadius, Rect, Sense, Stroke, StrokeKind, TextureHandle, Ui, pos2, vec2,
 };
 use jiff::ZonedDateTime as Zoned;
 use sc_library::Entry;
@@ -35,9 +34,7 @@ fn cover_uv(aspect: f32, target: f32) -> Rect {
 }
 
 pub(super) fn section(ui: &mut Ui, t: &Tokens, title: &str) {
-    ui.add_space(14.0);
-    ui.label(RichText::new(title).small().strong().color(t.text_muted));
-    ui.add_space(4.0);
+    crate::theme::section_header(ui, t, title);
 }
 
 /// A sidebar row: icon, label and count, highlighted when selected.
@@ -56,15 +53,19 @@ pub(super) fn nav_item(
     } else if resp.hovered() {
         t.surface_2
     } else {
-        Color32::TRANSPARENT
+        Color32::TRANSPARENT // colour-ok: no fill
     };
     ui.painter().rect_filled(rect, CornerRadius::same(6), fill);
-    let fg = if selected { t.accent } else { t.text };
+    let fg = if selected { t.accent_text } else { t.text };
     paint_icon(
         ui.painter(),
         Rect::from_center_size(pos2(rect.left() + 18.0, rect.center().y), vec2(16.0, 16.0)),
         icon,
-        if selected { t.accent } else { t.text_muted },
+        if selected {
+            t.accent_text
+        } else {
+            t.text_muted
+        },
     );
     let count_text = count.to_string();
     let count_galley =
@@ -155,7 +156,7 @@ pub(super) fn primary_button(ui: &mut Ui, t: &Tokens, label: &str) -> egui::Resp
     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 40.0), Sense::click());
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
     let fill = if resp.hovered() {
-        t.accent.gamma_multiply(0.85)
+        t.accent_hover()
     } else {
         t.accent
     };
@@ -165,7 +166,7 @@ pub(super) fn primary_button(ui: &mut Ui, t: &Tokens, label: &str) -> egui::Resp
         egui::Align2::CENTER_CENTER,
         label,
         egui::FontId::proportional(14.0),
-        Color32::WHITE,
+        t.on_accent,
     );
     resp
 }
@@ -177,7 +178,7 @@ pub(super) fn button(ui: &mut Ui, t: &Tokens, label: &str, width: f32) -> egui::
     let fill = if resp.hovered() {
         t.surface_2
     } else {
-        Color32::TRANSPARENT
+        Color32::TRANSPARENT // colour-ok: no fill
     };
     ui.painter().rect_filled(rect, CornerRadius::same(6), fill);
     ui.painter().rect_stroke(
@@ -203,7 +204,7 @@ fn paint_thumb(ui: &Ui, t: &Tokens, rect: Rect, tex: Option<&TextureHandle>, rou
         let aspect = tex.resolution()[0] as f32 / tex.resolution()[1].max(1) as f32;
         let uv = cover_uv(aspect, rect.width() / rect.height());
         ui.painter().add(egui::Shape::Rect(
-            egui::epaint::RectShape::filled(rect, round, Color32::WHITE).with_texture(tex.id(), uv),
+            egui::epaint::RectShape::filled(rect, round, Color32::WHITE).with_texture(tex.id(), uv), // colour-ok: image tint meaning "no tint"
         ));
     }
 }
@@ -316,7 +317,7 @@ pub(super) fn list_row(
     } else if resp.hovered() {
         t.surface_2
     } else {
-        Color32::TRANSPARENT
+        Color32::TRANSPARENT // colour-ok: no fill
     };
     ui.painter().rect_filled(rect, CornerRadius::same(6), fill);
     let thumb = Rect::from_min_size(rect.min + vec2(8.0, 6.0), vec2(72.0, 44.0));
