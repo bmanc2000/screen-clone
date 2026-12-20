@@ -146,6 +146,9 @@ pub struct Editor {
     frame_open: bool,
     /// The canvas preview of the document's effects.
     frame_preview: Option<frame::FramePreview>,
+    /// Saved styles per tool, and where they are saved (`None` in tests: never written).
+    presets: crate::presets::Presets,
+    presets_path: Option<PathBuf>,
 }
 
 impl std::fmt::Debug for Editor {
@@ -184,7 +187,20 @@ impl Editor {
             thumbs: None,
             frame_open: false,
             frame_preview: None,
+            presets: crate::presets::Presets::default(),
+            presets_path: None,
         }
+    }
+
+    /// Uses `presets`, saving changes to `path`.
+    pub fn set_presets(&mut self, presets: crate::presets::Presets, path: Option<PathBuf>) {
+        self.presets = presets;
+        self.presets_path = path;
+    }
+
+    #[cfg(test)]
+    pub fn presets(&self) -> &crate::presets::Presets {
+        &self.presets
     }
 
     /// Opens a plain `image` (not yet saved anywhere) for editing, replacing whatever was open.

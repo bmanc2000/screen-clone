@@ -816,13 +816,5 @@ impl EditorState {
     }
 }
 
-/// Quick style presets: (stroke colour, stroke width).
-pub const PRESETS: [(Color, f32); 4] = [
-    (Color::ANNOTATION_RED, 4.0),
-    (Color::HIGHLIGHT_YELLOW, 6.0),
-    (Color::rgb(0x3B, 0x82, 0xF6), 3.0),
-    (Color::WHITE, 5.0),
-];
-
 #[cfg(test)]
 mod tests;

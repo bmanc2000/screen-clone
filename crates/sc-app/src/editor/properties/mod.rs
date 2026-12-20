@@ -3,12 +3,13 @@
 
 mod layers;
 mod options;
+mod presets;
 
-use eframe::egui::{self, CornerRadius, Sense, Stroke, StrokeKind, Ui, vec2};
+use eframe::egui::{self, Ui};
 use sc_core::{LineCap, Object, ObjectKind, Point, StyleSlot};
 
-use super::state::{EditorState, PRESETS, SWATCHES, Tool};
-use super::widgets::{Icon, paint_icon, segmented, swatch, toggle};
+use super::state::{EditorState, SWATCHES, Tool};
+use super::widgets::{segmented, swatch, toggle};
 use super::{Editor, c32, same_rgb};
 use crate::theme::{self, Tokens};
 
@@ -22,9 +23,11 @@ fn heading(ui: &mut Ui, t: &Tokens, s: &str) {
 impl Editor {
     pub(super) fn properties(&mut self, ui: &mut Ui) {
         let t = *theme::tokens(ui.ctx().theme());
+        let library = &mut self.presets;
         let Some(open) = &mut self.open else { return };
         let st = &mut open.state;
         let selected = st.selected().cloned();
+        let mut presets_changed = false;
         ui.horizontal(|ui| {
             let title = selected.as_ref().map_or_else(
                 || st.tool().label().to_owned(),
@@ -46,9 +49,13 @@ impl Editor {
             ui.label("Click the image to take a colour into the current style.");
         } else if let Some(slot) = st.current_slot() {
             ui.add_enabled_ui(!selected.as_ref().is_some_and(|o| o.locked), |ui| {
+                presets_changed = presets::row(ui, &t, st, slot, library);
                 options::section(ui, &t, st, slot);
                 style_section(ui, &t, st, slot, selected.as_ref());
             });
+        }
+        if presets_changed && let Some(path) = &self.presets_path {
+            self.presets.save(path.clone());
         }
 
         ui.add_space(12.0);
@@ -95,7 +102,6 @@ fn crop_section(ui: &mut Ui, t: &Tokens, st: &mut EditorState) {
 /// Which style controls a slot shows.
 #[allow(clippy::struct_excessive_bools)]
 struct Controls {
-    presets: bool,
     colour: Option<&'static str>,
     fill: Option<&'static str>,
     width: Option<&'static str>,
@@ -107,7 +113,6 @@ struct Controls {
 
 fn controls(slot: StyleSlot) -> Controls {
     let none = Controls {
-        presets: false,
         colour: None,
         fill: None,
         width: None,
@@ -118,7 +123,6 @@ fn controls(slot: StyleSlot) -> Controls {
     };
     match slot {
         StyleSlot::Arrow | StyleSlot::Shape | StyleSlot::Pen => Controls {
-            presets: slot != StyleSlot::Pen,
             colour: Some("Style"),
             fill: (slot == StyleSlot::Shape).then_some("Fill"),
             width: Some("Width"),
@@ -179,32 +183,6 @@ fn style_section(
     let c = controls(slot);
     let mut s = style.clone();
     let mut merge = false;
-    if c.presets {
-        ui.add_space(8.0);
-        ui.label(egui::RichText::new("Presets").color(t.text_muted));
-        ui.horizontal(|ui| {
-            for (i, (color, width)) in PRESETS.iter().enumerate() {
-                let on = same_rgb(s.stroke, *color) && (s.stroke_width - width).abs() < 0.01;
-                let (r, resp) = ui.allocate_exact_size(vec2(54.0, 44.0), Sense::click());
-                let resp = resp.on_hover_text(format!("Preset {}", i + 1));
-                ui.painter()
-                    .rect_filled(r, CornerRadius::same(8), t.surface_2);
-                if on {
-                    ui.painter().rect_stroke(
-                        r,
-                        CornerRadius::same(8),
-                        Stroke::new(2.0, t.accent),
-                        StrokeKind::Inside,
-                    );
-                }
-                paint_icon(ui.painter(), r.shrink(12.0), Icon::Arrow, c32(*color));
-                if resp.clicked() {
-                    s.stroke = *color;
-                    s.stroke_width = *width;
-                }
-            }
-        });
-    }
     if let Some(label) = c.colour {
         heading(ui, t, label);
         ui.horizontal_wrapped(|ui| {

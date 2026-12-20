@@ -10,6 +10,7 @@ mod hotkeys;
 mod library_window;
 mod output;
 mod overlay;
+mod presets;
 mod shell;
 mod theme;
 mod thumbs;
@@ -227,6 +228,9 @@ impl App {
         let thumbs = thumbs::Thumbnails::new(ctx);
         let mut editor = Editor::new(fonts);
         editor.set_thumbnails(thumbs.clone());
+        if let Some(path) = presets::default_path() {
+            editor.set_presets(presets::Presets::load(&path), Some(path));
+        }
         Ok(Self {
             _hotkeys: manager,
             _tray: tray,

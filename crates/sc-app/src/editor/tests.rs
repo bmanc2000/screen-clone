@@ -140,6 +140,29 @@ fn blur_drawn_on_the_canvas_can_be_locked_from_the_layers_list() {
 }
 
 #[test]
+fn presets_apply_and_save_per_tool() {
+    let mut h = harness();
+    h.key_press(Key::A);
+    h.run();
+    h.get_by_label("Preset 2").click();
+    h.run();
+    let style = |h: &Harness<'_, TestApp>| h.state().editor.state().unwrap().current_style();
+    assert_eq!(style(&h).unwrap().stroke, sc_core::Color::HIGHLIGHT_YELLOW);
+    h.get_by_label("#22A06B").click();
+    h.run();
+    h.get_by_label("Save preset").click();
+    h.run();
+    let saved = h.state().editor.presets().of(sc_core::StyleSlot::Arrow);
+    assert_eq!(saved.len(), 5);
+    assert_eq!(saved.last(), style(&h).as_ref());
+    // Other tools keep their own presets.
+    assert_eq!(
+        h.state().editor.presets().of(sc_core::StyleSlot::Pen).len(),
+        3
+    );
+}
+
+#[test]
 fn tool_rail_buttons_switch_tools() {
     let mut h = harness();
     h.get_by_label("Shape (R)").click();
