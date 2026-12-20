@@ -47,6 +47,7 @@ pub enum Icon {
     Unlock,
     Up,
     Down,
+    Effects,
 }
 
 fn poly(painter: &egui::Painter, pts: Vec<Pos2>, stroke: Stroke) {

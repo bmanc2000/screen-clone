@@ -152,6 +152,20 @@ impl Editor {
             );
         }
 
+        if open.state.tool() == Tool::Crop {
+            self.frame_preview = None;
+        } else {
+            super::frame::refresh_preview(
+                &mut self.frame_preview,
+                ui.ctx(),
+                &open.state,
+                m.physical_zoom(),
+                t.bg,
+            );
+            if let Some(f) = &self.frame_preview {
+                f.paint(&painter, img_rect, open.state.doc().scaled_size().width);
+            }
+        }
         if let Some((points, style)) = open.state.pen_preview() {
             let pts: Vec<Pos2> = points
                 .iter()

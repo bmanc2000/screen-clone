@@ -76,26 +76,35 @@ pub fn paint(painter: &egui::Painter, o: Pos2, s: f32, st: Stroke, icon: Icon) {
             line(vec![p(2.5, 13.5), p(3.0, 13.0)]);
         }
         Icon::Lock | Icon::Unlock => {
-            painter.rect_stroke(
+            painter.rect_filled(
                 Rect::from_min_max(p(3.5, 7.5), p(12.5, 14.0)),
                 CornerRadius::same(1),
-                st,
-                StrokeKind::Middle,
+                color,
             );
-            let right = if icon == Icon::Lock { 10.5 } else { 13.5 };
+            // The shackle: closed over the body, or swung up and open to the right.
+            let lift = if icon == Icon::Lock { 0.0 } else { -2.0 };
+            let x1 = if icon == Icon::Lock { 10.5 } else { 13.5 };
+            let x0 = x1 - 5.0;
             line(vec![
-                p(5.5, 7.5),
-                p(5.5, 4.5),
-                p(8.0, 2.5),
-                p(right - 0.5, 3.5),
-                p(right, 5.0),
+                p(x0, 7.5),
+                p(x0, 4.5 + lift),
+                p(x0 + 1.0, 2.8 + lift),
+                p(x1 - 1.0, 2.8 + lift),
+                p(x1, 4.5 + lift),
+                p(x1, if icon == Icon::Lock { 7.5 } else { 5.5 + lift }),
             ]);
-            if icon == Icon::Lock {
-                line(vec![p(10.5, 5.0), p(10.5, 7.5)]);
-            }
         }
         Icon::Up => line(vec![p(4.0, 10.0), p(8.0, 6.0), p(12.0, 10.0)]),
         Icon::Down => line(vec![p(4.0, 6.0), p(8.0, 10.0), p(12.0, 6.0)]),
+        Icon::Effects => {
+            painter.rect_stroke(
+                Rect::from_min_max(p(2.5, 2.5), p(11.5, 11.5)),
+                CornerRadius::ZERO,
+                st,
+                StrokeKind::Middle,
+            );
+            line(vec![p(5.0, 14.0), p(14.0, 14.0), p(14.0, 5.0)]);
+        }
         _ => {
             painter.circle_stroke(p(8.0, 8.0), 5.0 * s, Stroke::new(st.width, Color32::GRAY));
         }

@@ -322,6 +322,14 @@ impl EditorState {
         }
     }
 
+    /// Sets the document's effects and output scale (Image size and Effects). `merge` folds
+    /// slider drags into one undo step. Values out of range are refused.
+    pub fn set_frame(&mut self, effects: sc_core::Effects, scale: Option<f32>, merge: bool) {
+        if (effects, scale) != (self.doc.effects, self.doc.scale) {
+            self.exec(Command::Frame { effects, scale }, merge);
+        }
+    }
+
     /// Removes the crop so the whole image shows again.
     pub fn reset_crop(&mut self) {
         self.crop_draft = None;

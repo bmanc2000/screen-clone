@@ -5,6 +5,7 @@
 //! that exports), into a texture laid over the base image, so the canvas matches the export.
 
 mod canvas;
+mod frame;
 mod icons;
 mod properties;
 pub mod state;
@@ -141,6 +142,10 @@ pub struct Editor {
     /// Recent library captures for the filmstrip, newest first.
     recent: Vec<sc_library::Entry>,
     thumbs: Option<Thumbnails>,
+    /// The Image size and effects window is open.
+    frame_open: bool,
+    /// The canvas preview of the document's effects.
+    frame_preview: Option<frame::FramePreview>,
 }
 
 impl std::fmt::Debug for Editor {
@@ -177,6 +182,8 @@ impl Editor {
             focus_settling: false,
             recent: Vec::new(),
             thumbs: None,
+            frame_open: false,
+            frame_preview: None,
         }
     }
 
@@ -238,6 +245,7 @@ impl Editor {
         });
         self.view = View::default();
         self.layers = Layers::default();
+        self.frame_preview = None;
         self.focused_text = None;
     }
 
@@ -410,6 +418,7 @@ impl Editor {
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(t.bg))
             .show(ui, |ui| self.canvas(ui));
+        self.frame_window(ui.ctx());
 
         // Slider and canvas gestures merge edits only while the pointer is held, and arrow-key
         // nudges only while a key is held.
@@ -455,6 +464,9 @@ impl Editor {
             }
             if i.consume_shortcut(&shortcut(Modifiers::COMMAND, Key::E)) {
                 actions.push(Action::QuickExport);
+            }
+            if i.consume_shortcut(&shortcut(Modifiers::COMMAND | Modifiers::ALT, Key::I)) {
+                self.frame_open = !self.frame_open;
             }
         });
         let Some(open) = &mut self.open else { return };
@@ -588,11 +600,22 @@ impl Editor {
                         self.view.set_zoom(&m, z);
                     }
                 }
-                let v = open.state.doc().visible_rect();
+                let v = open.state.doc().output_size();
                 ui.label(
-                    egui::RichText::new(format!("{:.0} × {:.0} px", v.width, v.height))
+                    egui::RichText::new(format!("{} × {} px", v.width, v.height))
                         .color(theme::tokens(ui.ctx().theme()).text_muted),
                 );
+                if icon_button(
+                    ui,
+                    Icon::Effects,
+                    "Image size and effects (Ctrl+Alt+I)",
+                    32.0,
+                    self.frame_open,
+                )
+                .clicked()
+                {
+                    self.frame_open = !self.frame_open;
+                }
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.add_enabled_ui(has_doc, |ui| {
@@ -634,16 +657,21 @@ impl Editor {
 
     fn tool_rail(&mut self, ui: &mut Ui) {
         let Some(open) = &mut self.open else { return };
-        ui.vertical_centered(|ui| {
-            ui.spacing_mut().item_spacing.y = 6.0;
-            for tool in Tool::ALL {
-                let icon = tool_icon(tool);
-                let label = format!("{} ({})", tool.label(), tool.shortcut());
-                if icon_button(ui, icon, &label, 40.0, open.state.tool() == tool).clicked() {
-                    open.state.set_tool(tool);
-                }
-            }
-        });
+        egui::ScrollArea::vertical()
+            .id_salt("tool-rail")
+            .show(ui, |ui| {
+                ui.vertical_centered(|ui| {
+                    ui.spacing_mut().item_spacing.y = 4.0;
+                    for tool in Tool::ALL {
+                        let icon = tool_icon(tool);
+                        let label = format!("{} ({})", tool.label(), tool.shortcut());
+                        if icon_button(ui, icon, &label, 36.0, open.state.tool() == tool).clicked()
+                        {
+                            open.state.set_tool(tool);
+                        }
+                    }
+                });
+            });
     }
 
     fn filmstrip(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {

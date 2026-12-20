@@ -84,6 +84,62 @@ fn tool_shortcuts_switch_tools() {
 }
 
 #[test]
+fn every_tool_has_a_working_shortcut_and_rail_button() {
+    let mut h = harness();
+    for t in Tool::ALL {
+        let key = Key::from_name(&t.shortcut().to_string()).unwrap();
+        h.key_press(key);
+        h.run();
+        assert_eq!(tool(&h), t, "{key:?}");
+        // The picker hands back to the tool before it; reset through Select.
+        h.key_press(Key::V);
+        h.run();
+        h.get_by_label(&format!("{} ({})", t.label(), t.shortcut()))
+            .click();
+        h.run();
+        assert_eq!(tool(&h), t, "rail button");
+        h.key_press(Key::V);
+        h.run();
+    }
+}
+
+#[test]
+fn the_effects_window_sets_a_border_and_the_export_grows() {
+    let mut h = harness();
+    h.key_press_modifiers(Modifiers::COMMAND | Modifiers::ALT, Key::I);
+    h.run();
+    // The row's label and its switch share the name; the switch comes second.
+    h.query_all_by_label("Border").last().unwrap().click();
+    h.run();
+    let doc = h.state().editor.state().unwrap().doc().clone();
+    let b = doc.effects.border.expect("border on");
+    assert_eq!(
+        (doc.output_size().width, doc.output_size().height),
+        (400 + 2 * b.width, 300 + 2 * b.width)
+    );
+    h.key_press_modifiers(Modifiers::COMMAND, Key::Z);
+    h.run();
+    assert!(h.state().editor.state().unwrap().doc().effects.is_none());
+}
+
+#[test]
+fn blur_drawn_on_the_canvas_can_be_locked_from_the_layers_list() {
+    let mut h = harness();
+    h.key_press(Key::B);
+    h.run();
+    let (a, b) = (screen(&h, 100.0, 100.0), screen(&h, 200.0, 150.0));
+    drag(&mut h, a, b);
+    let doc = h.state().editor.state().unwrap().doc().clone();
+    assert!(matches!(doc.objects[0].kind, ObjectKind::Blur { .. }));
+    h.get_by_label("Lock").click();
+    h.run();
+    assert!(h.state().editor.state().unwrap().doc().objects[0].locked);
+    h.key_press(Key::Delete);
+    h.run();
+    assert_eq!(objects(&h), 1, "a locked object is not deleted");
+}
+
+#[test]
 fn tool_rail_buttons_switch_tools() {
     let mut h = harness();
     h.get_by_label("Shape (R)").click();
@@ -458,6 +514,23 @@ fn screenshot() {
         h.run();
         let (a, b) = (screen(&h, 60.0, 180.0), screen(&h, 200.0, 260.0));
         drag(&mut h, a, b);
+        for (key, from, to) in [
+            (Key::B, (300.0, 30.0), (380.0, 80.0)),
+            (Key::H, (220.0, 230.0), (380.0, 250.0)),
+            (Key::S, (20.0, 20.0), (220.0, 150.0)),
+        ] {
+            h.key_press(key);
+            h.run();
+            let (a, b) = (screen(&h, from.0, from.1), screen(&h, to.0, to.1));
+            drag(&mut h, a, b);
+        }
+        h.key_press(Key::N);
+        h.run();
+        let p = screen(&h, 330.0, 150.0);
+        drag(&mut h, p, p);
+        h.key_press_modifiers(Modifiers::COMMAND | Modifiers::ALT, Key::I);
+        h.run();
+        h.query_all_by_label("Shadow").last().unwrap().click();
         h.run();
         let img = h.render().unwrap();
         img.save(dir.join(format!("editor-{name}.png"))).unwrap();
