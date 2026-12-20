@@ -409,7 +409,8 @@ pub struct Carry {
 }
 
 impl Carry {
-    /// The `assets/` entry names to copy from `from`, and their compressed size in total: none
+    /// The `assets/` entry names to copy from `from`, and their size in total (compressed data
+    /// plus comments and extra fields): none
     /// unless `doc` has unknown objects and `from` holds the same document; never one in
     /// `written`. Names come from the central directory, and only those entries are opened.
     /// An entry that cannot be opened, claims more data than the file holds, or is over
@@ -452,7 +453,11 @@ impl Carry {
                         tracing::warn!(name, "not carrying an asset whose data overruns its file");
                         continue;
                     }
-                    size
+                    // The copy keeps the entry's comment and extra fields (in both headers),
+                    // so they count toward the caps and the reserve too.
+                    let extra = entry.extra_data().map_or(0, |e| e.len());
+                    let overhead = entry.comment_raw().len().saturating_add(extra * 2);
+                    size.saturating_add(u64::try_from(overhead).unwrap_or(u64::MAX))
                 }
                 Some(Err(e)) => {
                     tracing::warn!(name, error = %e, "not carrying an unreadable asset");
@@ -665,8 +670,11 @@ pub enum Replaced {
     /// `path` was replaced.
     Yes,
     /// Nothing was written. The carry is handed back, to save elsewhere with it: it now reads
-    /// from the archive just encoded (in memory), which holds the carried entries as they were
-    /// when the file was read, since the file itself has changed meanwhile.
+    /// from the archive just encoded (in memory), since the file itself has changed meanwhile.
+    /// That archive usually holds the carried entries as they were when the file was read, but
+    /// if the file was changed in place during the encode (or copying them failed) they were
+    /// dropped from it, so the new capture then lacks the unknown objects' assets. The original
+    /// file is not replaced and keeps them.
     Declined(Option<Box<Carry>>),
 }
 

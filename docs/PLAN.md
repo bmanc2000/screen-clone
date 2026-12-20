@@ -405,7 +405,7 @@ Notes:
     file is saved as a new capture rather than failing the save, so edits are never stuck in
     memory.
 
-- 2026-12-19 (review rounds 2-5, `/bc-code-review` on PR #3; resolutions posted per round):
+- 2026-12-19 (review rounds 2-7, `/bc-code-review` on PR #3; resolutions posted per round):
   the guard against overwriting is now the document's identity, not its path.
   - Round 2 (14 rows): a capture whose file could not be written is kept as a failed save for
     Retry and quit; a save replaces its file only when the file's `document.json` hash matches
@@ -435,6 +435,13 @@ Notes:
     `metadata.json`, with separate wording when the file cannot be read; a declined replace
     carries assets into the new capture from the encoded archive; carry caps are 32 MiB per
     entry and 256 MiB in total, reserved up front (`task test`: 288 passed, 6 skipped).
+  - Round 7 (final gate, 2 findings): carried entries' comments and extra fields now count
+    toward the per-entry and total caps and the reserve estimate (test with a large comment;
+    `task test`: 289 passed, 6 skipped).
+    Declined: a replace declined because the file changed in place during the encode gives a
+    new capture without the unknown objects' assets; the original file is not replaced and
+    keeps them, and unknown object types exist only in future builds. Streaming archives to
+    disk (M5) removes the remaining in-memory carry findings.
   - Declined: rendering before the decision costs time on superseded retries only; a
     single-instance guard (see the decisions log in ARCHITECTURE.md for the cross-process
     limit that remains).
@@ -459,6 +466,8 @@ Notes:
 - [ ] `.snagx` import (single file and whole folder)
 - [ ] Installer (`task package`) and start-with-Windows option
 - [ ] Performance pass: capture-to-editor under 1 s on a 4K monitor
+- [ ] Stream `.scln` archives straight to the `.part` file instead of building them in memory
+  (removes the carry memory findings from M3 review rounds 6-7)
 - [ ] Independent code review; findings addressed
 
 Notes:

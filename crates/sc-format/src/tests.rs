@@ -848,6 +848,56 @@ fn carried_assets_stop_at_the_size_cap() {
     assert_eq!(read_from(Cursor::new(out)).unwrap().document, c.document);
 }
 
+#[test]
+fn carried_entries_count_their_comments_and_extra_fields() {
+    // Two 10-byte orphan assets, one with a 60 KB comment and a 1 KB extra field, which the
+    // raw copy keeps: a 1000-byte cap carries only the plain one, and with no cap the
+    // reserved estimate still covers the whole archive.
+    let plain = asset_name(&sha256_hex(b"plain"));
+    let padded = asset_name(&sha256_hex(b"padded"));
+    let bytes = with_unknown_object(&[(plain.clone(), vec![1_u8; 10])]);
+    let bytes = {
+        let mut z = ZipWriter::new_append(Cursor::new(bytes)).unwrap();
+        let mut options = zip::write::FullFileOptions::default()
+            .compression_method(CompressionMethod::Stored)
+            .with_file_comment("c".repeat(60_000));
+        options
+            .add_extra_field(0x1234, [7_u8; 1000], false)
+            .unwrap();
+        z.start_file(padded.as_str(), options).unwrap();
+        z.write_all(&[2_u8; 10]).unwrap();
+        z.finish().unwrap().into_inner()
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("cap.scln");
+    std::fs::write(&path, &bytes).unwrap();
+    let c = read(&path).unwrap();
+    let encode = |cap| {
+        let mut carry = Carry {
+            from: open_existing(&path).unwrap(),
+            document: c.document.id.unwrap(),
+        };
+        let mut estimate = 0;
+        let out = write_archive(
+            Cursor::new(Vec::new()),
+            &c,
+            &c.base,
+            Some(&mut carry),
+            cap,
+            |_, n| estimate = n,
+        )
+        .unwrap()
+        .into_inner();
+        (entry_names(&out), out.len(), estimate)
+    };
+    let (names, _, _) = encode(1000);
+    assert!(names.contains(&plain));
+    assert!(!names.contains(&padded), "its comment is over the cap");
+    let (names, len, estimate) = encode(MAX_CARRY_BYTES);
+    assert!(names.contains(&plain) && names.contains(&padded));
+    assert!(estimate >= len, "estimate {estimate} < archive {len}");
+}
+
 /// `contents()` with an unknown object, as a newer build wrote it, plus `extra` entries
 /// (name, bytes), stored.
 fn with_unknown_object(extra: &[(String, Vec<u8>)]) -> Vec<u8> {
