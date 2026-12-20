@@ -177,6 +177,8 @@ struct App {
     overlay: Option<Overlay>,
     /// Incremented per overlay so each gets fresh viewport ids.
     session: u64,
+    /// The id of the last capture sent to the worker; see [`output::CaptureJob::id`].
+    capture_id: u64,
     /// When the toolbar's delay button was used: when to freeze the screen again.
     delayed_capture: Option<Instant>,
     /// Overlay choices remembered between captures.
@@ -308,6 +310,7 @@ impl App {
             backend: backend(),
             overlay: None,
             session: 0,
+            capture_id: 0,
             delayed_capture: None,
             tool: Tool::default(),
             include_cursor: false,
@@ -331,14 +334,14 @@ impl App {
         })
     }
 
-    /// Freezes the screen for a capture, unless failed saves already hold too much memory
+    /// Freezes the screen for a capture, unless unwritten saves already hold too much memory
     /// (see [`output::PendingSaves::is_full`]): then the capture is refused and the editor
     /// shows why, so nothing already captured is ever dropped.
     fn snapshot(&mut self, ctx: &egui::Context) -> Option<Snapshot> {
         if let Some(why) = self.pending.refusal() {
             tracing::error!(
                 failed = self.pending.failed_count(),
-                bytes = self.pending.failed_bytes(),
+                bytes = self.pending.unsaved_bytes(),
                 "capture refused: too many unsaved captures in memory"
             );
             self.editor.set_alert(Some(why.clone()));
@@ -426,11 +429,18 @@ impl App {
         doc.metadata = capture::metadata(snapshot, &rect);
         let stem = output::file_stem(&output::local_time(snapshot.taken_at()));
         self.set_status("Saving the capture…");
-        self.send(output::Job::Capture(output::CaptureJob {
+        // Until the worker reports back, the capture counts against the memory cap.
+        self.capture_id += 1;
+        let id = self.capture_id;
+        let bytes = u64::try_from(img.as_raw().len()).unwrap_or(u64::MAX);
+        if self.try_send(output::Job::Capture(output::CaptureJob {
+            id,
             image: img,
             doc,
             stem,
-        }));
+        })) {
+            self.pending.track_capture(id, bytes);
+        }
     }
 
     /// Opens a document in the editor. Unsaved edits to the one it replaces are saved into
@@ -533,10 +543,17 @@ impl App {
     }
 
     fn send(&mut self, job: output::Job) {
-        if !self.saver.send(job) {
+        self.try_send(job);
+    }
+
+    /// Queues `job` for the worker. False (with a status) when the worker has stopped.
+    fn try_send(&mut self, job: output::Job) -> bool {
+        let sent = self.saver.send(job);
+        if !sent {
             tracing::error!("the output thread has stopped");
             self.set_status("Saving is unavailable; see the log");
         }
+        sent
     }
 
     fn set_status(&mut self, msg: &str) {
@@ -1021,6 +1038,7 @@ mod tests {
     fn capture() -> output::Job {
         let image = image::RgbaImage::from_pixel(5, 4, image::Rgba([1, 2, 3, 255]));
         output::Job::Capture(output::CaptureJob {
+            id: 1,
             doc: sc_core::Document::new(sc_core::Size::new(5, 4)),
             image,
             stem: "cap".into(),

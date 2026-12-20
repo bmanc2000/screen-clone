@@ -66,7 +66,7 @@ A ZIP archive (PNG entries stored, JSON deflated):
 
 ```
 manifest.json     formatVersion, appVersion, part list
-document.json     canvas size, crop, effects, objects in z-order
+document.json     document id, canvas size, crop, effects, objects in z-order
 metadata.json     capture time, source app, window title, URL, monitor, DPI
 base.png          original pixels, never modified
 flattened.png     current render, for other apps and quick preview
@@ -74,6 +74,11 @@ thumbnail.webp    320 px wide, for the library grid
 assets/<sha256>.png   cursor and any other bitmap object
 ```
 
+- `document.json` carries the document's `id`, a random UUID given when the capture is made and
+  kept through every save, tag change and move. A save that falls back to a new capture gives
+  the copy a fresh id. Files without an id (none outside tests) match no document, so they are
+  never replaced: a save of one becomes a new capture. The field is additive within format
+  version 1 (unknown fields are ignored), so the version stays 1.
 - `document.json` carries `formatVersion` (currently 1). Objects whose `type` this build does
   not know are kept verbatim and written back on save. `Document::validate()` runs on every
   save and load and rejects non-finite or negative geometry.
@@ -95,7 +100,9 @@ assets/<sha256>.png   cursor and any other bitmap object
 - The SHA-256 of the stored `document.json` is the document's *version*. It changes with the
   annotations but not with a tag or favourite change or a move. The editor remembers the
   version it opened or last saved; a save into an existing file only replaces it when the file
-  still holds that version (or the one this app last wrote for the same open document), and
+  holds the same document id (the one guarantee against overwriting another capture: the
+  output worker's path bookkeeping of moves and created files is best-effort, and a mistake
+  there can only make a duplicate) and still holds that version (or the one this app last wrote for the same open document), and
   otherwise writes the edits as a new capture, so a late or retried save never replaces newer
   edits. A save older (by export sequence) than one already written for the same open
   document, into a file that still holds it, is skipped. A document whose file was deleted is
@@ -105,14 +112,19 @@ assets/<sha256>.png   cursor and any other bitmap object
   cannot see) every asset in the file is read and written back. Each is checked against its
   SHA-256 name on write and read, and the same bitmap is stored once. Those unreferenced
   assets are read last (after every part this build needs); one that is unreadable, over a
-  limit or does not match its hash is skipped with a warning, not fatal.
+  limit or does not match its hash is skipped with a warning, not fatal. A save into (or
+  beside) a file holding the same document id copies every such `assets/` entry it does not
+  write itself raw from that file (`ZipWriter::raw_copy_file`, never decompressed) and lists
+  it in the manifest, so skipped assets survive byte for byte. The identity check and the copy
+  use one open handle.
 - Reading never trusts the archive: at most 4096 entries; names with `..`, a root, a drive or a
   backslash reject the file; JSON entries are read through a 32 MiB limit and images through
   512 MiB whatever their headers say. A PNG's header is read before it is decoded: `base.png`
   must match the canvas and `flattened.png` must fit within it (otherwise Copy and Export
   render the document instead); anything but 8-bit RGBA, which is all the app writes, is
   refused; and decoding may allocate only what the declared size needs plus 16 MiB (never more
-  than 2 GiB, at most 32768 px per side).
+  than 2 GiB, at most 32768 px per side). The 16 MiB is the `png` crate's own budget from
+  construction, so an ICC profile that inflates large is dropped at 16 MiB.
 
 ## Library
 
@@ -211,5 +223,11 @@ assets/<sha256>.png   cursor and any other bitmap object
 | 2026-12-19 | Stale leftovers are deleted only at start-up | A sync mid-session (watcher overflow) must never touch files a save may be using |
 | 2026-12-19 | An older save of a document arriving after a newer one was written is skipped, not saved as a new capture | The newer save is the user's latest state of the same document; a copy would bring back what they removed. The app already drops such failed saves once the newer one reports back |
 | 2026-12-19 | The worker's move map is not followed while a file exists at a move's old path, and is pruned when the worker puts a file there | Moves are keyed by path (library ops carry no document); a file at the old path is a different document whose saves must stay its own |
-| 2026-12-19 | Failed saves are never dropped for memory; above 512 MiB new captures are refused with an alert | Bounds memory while the library folder is unwritable without losing anything already captured |
+| 2026-12-19 | Unwritten saves are never dropped for memory; above 512 MiB new captures are refused with an alert | Bounds memory while the library folder is unwritable without losing anything already captured |
 | 2026-12-19 | `.scln` PNGs must be 8-bit RGBA; `flattened.png` must fit the canvas | The app writes only RGBA8, so no conversion copy is needed and a crafted header cannot allocate beyond what the document's own size allows |
+| 2026-12-19 | Every document carries a UUID in `document.json`; a save replaces a file only when the ids match | Untouched same-size captures share a version hash, so version checks alone let a stale path (trash, then a new capture at the freed name) overwrite another capture. Path bookkeeping stays best-effort |
+| 2026-12-19 | No format version bump for the document id | Additive field within major 1; older builds of the same major ignore it |
+| 2026-12-19 | Skipped assets of unknown objects are carried with `raw_copy_file` from the same document's file; readable ones are still also kept in memory | Raw copy keeps over-limit or corrupt assets byte for byte; the in-memory copies cover a source file that has gone |
+| 2026-12-19 | PNG `max_alloc` is set to the 16 MiB slack before the header is read | `image` passes `max_alloc` to `png` only at construction, and iCCP is inflated while the header is read |
+| 2026-12-19 | The 512 MiB capture cap counts failed, waiting and in-flight saves and captures | Retry moved failed saves to an uncounted list, so Retry + capture could grow memory without limit |
+| 2026-12-19 | No single-instance guard yet | A named mutex needs Win32 FFI (`unsafe`) or a new crate, and a guard alone would break `--open`/`--capture` while the tray app runs (needs forwarding to the running instance). The id check already stops a second process overwriting another capture |

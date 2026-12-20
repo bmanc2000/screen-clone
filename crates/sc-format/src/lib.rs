@@ -24,7 +24,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use image::{ImageEncoder as _, RgbaImage};
-use sc_core::{Document, Metadata, ObjectKind};
+use sc_core::{Document, DocumentId, Metadata, ObjectKind};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use zip::write::SimpleFileOptions;
@@ -64,8 +64,10 @@ const MAX_TOTAL_BYTES: u64 = 1 << 30;
 /// Largest image accepted, per side, and the most memory a decoder may ever allocate.
 const MAX_IMAGE_SIDE: u32 = 32_768;
 const MAX_DECODE_ALLOC: u64 = 2 << 30;
-/// What a PNG decoder may allocate beyond the RGBA pixels its header declares (row buffers,
-/// the inflate window).
+/// What a PNG decoder may allocate beyond the RGBA pixels its header declares: the `png`
+/// crate's own buffers (ancillary chunk data, an inflated ICC profile, row buffers). It is the
+/// `png` crate's whole budget, set before the header is read (`image` cannot change it later),
+/// so a small file whose ICC profile inflates to hundreds of megabytes stops at this.
 const DECODE_SLACK: u64 = 16 << 20;
 
 /// Why an archive could not be read or written.
@@ -271,6 +273,72 @@ fn json<T: Serialize>(name: &'static str, value: &T) -> Result<Vec<u8>> {
     serde_json::to_vec_pretty(value).map_err(|source| FormatError::Json { name, source })
 }
 
+/// An existing `.scln`, opened before a save replaces it or saves beside it: what it holds
+/// (read once, from the open file), and the open archive, so that entries this build does not
+/// read can be carried into the save from the very file that was checked (see [`Carry`]).
+pub struct Existing {
+    archive: Archive<BufReader<File>>,
+    /// The file's manifest, document and metadata, and its version.
+    pub summary: Summary,
+}
+
+impl std::fmt::Debug for Existing {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Existing")
+            .field("summary", &self.summary)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Opens the `.scln` at `path` and reads its summary (as [`read_summary`]), keeping it open.
+///
+/// # Errors
+/// As [`read_summary`].
+pub fn open_existing(path: &Path) -> Result<Existing> {
+    let mut archive = open(path)?;
+    let summary = archive.summary()?;
+    Ok(Existing { archive, summary })
+}
+
+/// Assets to carry into a save from an existing file of the same document: while the document
+/// holds objects of types this build does not know, every `assets/` entry of `from` that the
+/// save does not write itself is copied raw (never decompressed or checked), so assets this
+/// build skipped on reading (over a limit, corrupt) survive for the newer build that wrote
+/// them. Nothing is carried unless `from` holds the document `document` (its id), so assets
+/// never move between captures.
+#[derive(Debug)]
+pub struct Carry {
+    pub from: Existing,
+    /// The id the saved document has in `from`.
+    pub document: DocumentId,
+}
+
+impl Carry {
+    /// The `assets/` entry names to copy from `from`: none unless `doc` has unknown objects
+    /// and `from` holds the same document; never one in `written`.
+    fn names(&self, doc: &Document, written: &[(String, &Arc<[u8]>)]) -> Vec<String> {
+        if doc.unknown_objects.is_empty() {
+            return Vec::new();
+        }
+        if self.from.summary.document.id != Some(self.document) {
+            tracing::warn!("not carrying assets from a file that holds another document");
+            return Vec::new();
+        }
+        let mut names: Vec<String> = self
+            .from
+            .archive
+            .zip
+            .file_names()
+            // Names were checked when the archive was opened.
+            .filter_map(|n| n.ok().map(std::borrow::Cow::into_owned))
+            .filter(|n| asset_hash(n).is_some() && !written.iter().any(|(w, _)| w == n))
+            .collect();
+        names.sort_unstable();
+        names.dedup();
+        names
+    }
+}
+
 /// Writes the archive for `contents` to `w`. `flattened` is the current render, from which the
 /// thumbnail is made.
 ///
@@ -278,6 +346,16 @@ fn json<T: Serialize>(name: &'static str, value: &T) -> Result<Vec<u8>> {
 /// When the document is invalid, does not match the base image, refers to a missing asset, or
 /// writing fails.
 pub fn write_to<W: Write + Seek>(w: W, contents: &Contents, flattened: &RgbaImage) -> Result<W> {
+    write_archive(w, contents, flattened, None)
+}
+
+/// [`write_to`], carrying assets from an existing file of the same document; see [`Carry`].
+fn write_archive<W: Write + Seek>(
+    w: W,
+    contents: &Contents,
+    flattened: &RgbaImage,
+    carry: Option<&mut Carry>,
+) -> Result<W> {
     let doc = &contents.document;
     let doc_json = doc.to_json()?;
     let expected = (doc.canvas.width, doc.canvas.height);
@@ -305,6 +383,13 @@ pub fn write_to<W: Write + Seek>(w: W, contents: &Contents, flattened: &RgbaImag
         }
         assets.push((asset_name(hash), bytes));
     }
+    let carried = carry
+        .as_deref()
+        .map_or_else(Vec::new, |c| c.names(doc, &assets));
+    let entry_count = 6 + assets.len() + carried.len();
+    if entry_count > MAX_ENTRIES {
+        return Err(FormatError::TooManyEntries(entry_count));
+    }
     let image_err = |name: &str| {
         let name = name.to_owned();
         move |source| FormatError::Image { name, source }
@@ -317,6 +402,7 @@ pub fn write_to<W: Write + Seek>(w: W, contents: &Contents, flattened: &RgbaImag
         .map(str::to_owned)
         .collect();
     parts.extend(assets.iter().map(|(n, _)| n.clone()));
+    parts.extend(carried.iter().cloned());
     let manifest = Manifest {
         format_version: FORMAT_VERSION,
         app_version: env!("CARGO_PKG_VERSION").to_owned(),
@@ -346,6 +432,19 @@ pub fn write_to<W: Write + Seek>(w: W, contents: &Contents, flattened: &RgbaImag
         zip.start_file(name, stored)?;
         zip.write_all(bytes).map_err(zip::result::ZipError::Io)?;
     }
+    if let Some(c) = carry
+        && !carried.is_empty()
+    {
+        let mut left: std::collections::BTreeSet<&str> =
+            carried.iter().map(String::as_str).collect();
+        let source = &mut c.from.archive.zip;
+        for i in 0..source.len() {
+            let entry = source.by_index_raw(i)?;
+            if left.remove(entry.name()?.as_ref()) {
+                zip.raw_copy_file(entry)?;
+            }
+        }
+    }
     Ok(zip.finish()?)
 }
 
@@ -354,7 +453,23 @@ pub fn write_to<W: Write + Seek>(w: W, contents: &Contents, flattened: &RgbaImag
 /// # Errors
 /// See [`write_to`]; on any error `path` is left as it was.
 pub fn save(path: &Path, contents: &Contents, flattened: &RgbaImage) -> Result<()> {
-    let bytes = write_to(Cursor::new(Vec::new()), contents, flattened)?.into_inner();
+    save_carrying(path, contents, flattened, None)
+}
+
+/// [`save`], carrying assets from `carry` (see [`Carry`]). The existing file is closed before
+/// `path` is replaced (it may be `path` itself).
+///
+/// # Errors
+/// See [`save`].
+pub fn save_carrying(
+    path: &Path,
+    contents: &Contents,
+    flattened: &RgbaImage,
+    mut carry: Option<Carry>,
+) -> Result<()> {
+    let bytes =
+        write_archive(Cursor::new(Vec::new()), contents, flattened, carry.as_mut())?.into_inner();
+    drop(carry);
     atomic::write_replace(path, |w| w.write_all(&bytes)).map_err(io_err(path))
 }
 
@@ -369,7 +484,23 @@ pub fn save_new(
     contents: &Contents,
     flattened: &RgbaImage,
 ) -> Result<PathBuf> {
-    let bytes = write_to(Cursor::new(Vec::new()), contents, flattened)?.into_inner();
+    save_new_carrying(dir, stem, contents, flattened, None)
+}
+
+/// [`save_new`], carrying assets from `carry` (see [`Carry`]).
+///
+/// # Errors
+/// See [`save_new`].
+pub fn save_new_carrying(
+    dir: &Path,
+    stem: &str,
+    contents: &Contents,
+    flattened: &RgbaImage,
+    mut carry: Option<Carry>,
+) -> Result<PathBuf> {
+    let bytes =
+        write_archive(Cursor::new(Vec::new()), contents, flattened, carry.as_mut())?.into_inner();
+    drop(carry);
     atomic::write_new(dir, stem, EXTENSION, |w| w.write_all(&bytes)).map_err(io_err(dir))
 }
 
@@ -472,6 +603,16 @@ impl<R: Read + Seek> Archive<R> {
         Ok((doc, version))
     }
 
+    fn summary(&mut self) -> Result<Summary> {
+        let manifest = self.manifest()?;
+        let (document, version) = self.document()?;
+        Ok(Summary {
+            manifest,
+            document,
+            version,
+        })
+    }
+
     fn metadata(&mut self) -> Result<Metadata> {
         let bytes = self.require(METADATA, MAX_JSON_BYTES)?;
         serde_json::from_slice(&bytes).map_err(|source| FormatError::Json {
@@ -499,21 +640,17 @@ enum Fit {
 /// checked before any pixels are decoded: the size against `fit`, and the colour type, which
 /// must be 8-bit RGBA (as this app writes; a palette with transparency decodes to it too).
 /// Anything else is rejected, so no conversion copy is ever made, and the decoder may allocate
-/// only what the declared size needs as 8-bit RGBA (plus [`DECODE_SLACK`]): a crafted header
-/// cannot make it allocate more than a genuine image of that size would.
+/// only what the declared size needs as 8-bit RGBA, plus [`DECODE_SLACK`] for the `png`
+/// crate's own buffers from the start (see [`png_decoder`]): neither a crafted header nor a
+/// compressed chunk can make it allocate more than a genuine image of that size would.
 fn decode_png(name: &str, bytes: &[u8], fit: Fit) -> Result<RgbaImage> {
     use image::ImageDecoder as _;
     let err = |source| FormatError::Image {
         name: name.to_owned(),
         source,
     };
-    let mut limits = image::Limits::default();
-    limits.max_image_width = Some(MAX_IMAGE_SIDE);
-    limits.max_image_height = Some(MAX_IMAGE_SIDE);
-    let mut reader = image::ImageReader::with_format(Cursor::new(bytes), image::ImageFormat::Png);
-    reader.limits(limits.clone());
-    // Reads only the header.
-    let mut decoder = reader.into_decoder().map_err(err)?;
+    let mut decoder = png_decoder(name, bytes)?;
+    let mut limits = size_limits();
     let (w, h) = decoder.dimensions();
     let fits = match fit {
         Fit::Exact(c) => (w, h) == c,
@@ -543,6 +680,28 @@ fn decode_png(name: &str, bytes: &[u8], fit: Fit) -> Result<RgbaImage> {
     Ok(image::DynamicImage::from_decoder(decoder)
         .map_err(err)?
         .into_rgba8())
+}
+
+/// The dimension limits every PNG is read with.
+fn size_limits() -> image::Limits {
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_IMAGE_SIDE);
+    limits.max_image_height = Some(MAX_IMAGE_SIDE);
+    limits
+}
+
+/// A PNG decoder that has read the header and the chunks before the pixels (an ICC profile is
+/// inflated here), with at most [`DECODE_SLACK`] for the `png` crate's own buffers.
+fn png_decoder<'a>(name: &str, bytes: &'a [u8]) -> Result<impl image::ImageDecoder + 'a> {
+    let mut limits = size_limits();
+    // The `png` crate takes its allocation limit from these, once, at construction.
+    limits.max_alloc = Some(DECODE_SLACK);
+    let mut reader = image::ImageReader::with_format(Cursor::new(bytes), image::ImageFormat::Png);
+    reader.limits(limits);
+    reader.into_decoder().map_err(|source| FormatError::Image {
+        name: name.to_owned(),
+        source,
+    })
 }
 
 /// Reads a whole archive from `reader`: document, metadata, base image and assets.
@@ -575,8 +734,10 @@ fn read_archive<R: Read + Seek>(mut a: Archive<R>) -> Result<(Contents, String)>
     // Objects of unknown types may refer to any asset; keep them all to write back on save
     // (see `write_to`), within the same limits. They are read last, so the parts this build
     // needs always come first out of the archive's budget, and one that is unreadable, over
-    // a limit or does not match its hash is skipped with a warning (and so dropped on the next
-    // save) rather than making the whole document unreadable.
+    // a limit or does not match its hash is skipped with a warning rather than making the whole
+    // document unreadable. A save into (or beside) the same document's file copies the skipped
+    // ones over raw (see `Carry`); these in-memory copies are what survives when that file has
+    // gone.
     if !document.unknown_objects.is_empty() {
         let names: Vec<String> = a
             .zip
@@ -654,14 +815,7 @@ pub struct Summary {
 /// # Errors
 /// As [`read`], for those parts.
 pub fn read_summary(path: &Path) -> Result<Summary> {
-    let mut a = open(path)?;
-    let manifest = a.manifest()?;
-    let (document, version) = a.document()?;
-    Ok(Summary {
-        manifest,
-        document,
-        version,
-    })
+    open(path)?.summary()
 }
 
 /// The bytes of `thumbnail.webp`, or `None` if the file has none.

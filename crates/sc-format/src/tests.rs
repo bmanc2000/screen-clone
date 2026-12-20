@@ -699,3 +699,140 @@ fn document_versions_change_with_annotations_only() {
     save(&path, &d, &d.base).unwrap();
     assert_ne!(read_versioned(&path).unwrap().1, v);
 }
+
+/// The stored (raw, still compressed) bytes, method and CRC of entry `name`.
+fn raw_entry(bytes: &[u8], name: &str) -> (CompressionMethod, u32, Vec<u8>) {
+    let mut a = ZipArchive::new(Cursor::new(bytes)).unwrap();
+    let mut e = a.get_raw_by_raw_name(name.as_bytes()).unwrap();
+    let mut raw = Vec::new();
+    e.read_to_end(&mut raw).unwrap();
+    (e.compression(), e.crc32(), raw)
+}
+
+#[test]
+fn skipped_assets_of_unknown_objects_are_carried_byte_for_byte() {
+    // A newer build's file: its unknown objects use an asset over this build's limit and one
+    // this build sees as corrupt. Neither is read, but saves into the same document's file
+    // copy both over untouched.
+    let corrupt_hash = sha256_hex(b"whatever the newer build meant");
+    let big = vec![0_u8; usize::try_from(MAX_ASSET_BYTES).unwrap() + 1];
+    let big_hash = sha256_hex(&big);
+    let bytes = rewrite(&archive(&contents()), |n, d| {
+        Some(if n == DOCUMENT {
+            let mut v: serde_json::Value = serde_json::from_slice(&d).unwrap();
+            let objects = v["objects"].as_array_mut().unwrap();
+            objects.push(serde_json::json!({"type": "sticker", "asset": corrupt_hash}));
+            objects.push(serde_json::json!({"type": "sticker", "asset": big_hash}));
+            serde_json::to_vec(&v).unwrap()
+        } else {
+            d
+        })
+    });
+    let bytes = {
+        let mut z = ZipWriter::new_append(Cursor::new(bytes)).unwrap();
+        let deflate = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+        z.start_file(asset_name(&corrupt_hash), deflate).unwrap();
+        z.write_all(b"corrupt").unwrap();
+        z.start_file(asset_name(&big_hash), deflate).unwrap();
+        z.write_all(&big).unwrap();
+        z.finish().unwrap().into_inner()
+    };
+    let orphans = [asset_name(&corrupt_hash), asset_name(&big_hash)];
+    let original: Vec<_> = orphans.iter().map(|n| raw_entry(&bytes, n)).collect();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("cap.scln");
+    std::fs::write(&path, &bytes).unwrap();
+    let c = read(&path).unwrap();
+    assert!(!c.assets.contains_key(&corrupt_hash) && !c.assets.contains_key(&big_hash));
+    let id = c.document.id.unwrap();
+    let carry = |path: &Path, document| {
+        Some(Carry {
+            from: open_existing(path).unwrap(),
+            document,
+        })
+    };
+    // Saved twice in place, then beside it as a new file of the same document.
+    for _ in 0..2 {
+        save_carrying(&path, &c, &c.base, carry(&path, id)).unwrap();
+        let now = std::fs::read(&path).unwrap();
+        for (name, before) in orphans.iter().zip(&original) {
+            assert_eq!(&raw_entry(&now, name), before, "{name}");
+        }
+        let manifest: Manifest = serde_json::from_slice(&read_entry(&now, MANIFEST)).unwrap();
+        assert!(orphans.iter().all(|n| manifest.parts.contains(n)));
+        assert_eq!(read(&path).unwrap().document, c.document);
+    }
+    let copy = save_new_carrying(dir.path(), "copy", &c, &c.base, carry(&path, id)).unwrap();
+    let copied = std::fs::read(&copy).unwrap();
+    for (name, before) in orphans.iter().zip(&original) {
+        assert_eq!(&raw_entry(&copied, name), before, "{name}");
+    }
+    // Never from a file of another document, and not once the unknown objects are gone.
+    let other = save_new_carrying(
+        dir.path(),
+        "other",
+        &c,
+        &c.base,
+        carry(&path, DocumentId::new()),
+    )
+    .unwrap();
+    let mut known_only = c.clone();
+    known_only.document.unknown_objects.clear();
+    let plain =
+        save_new_carrying(dir.path(), "plain", &known_only, &c.base, carry(&path, id)).unwrap();
+    for p in [other, plain] {
+        let names = entry_names(&std::fs::read(&p).unwrap());
+        assert!(
+            orphans.iter().all(|n| !names.contains(n)),
+            "{}",
+            p.display()
+        );
+    }
+}
+
+/// The decompressed bytes of entry `name`.
+fn read_entry(bytes: &[u8], name: &str) -> Vec<u8> {
+    let mut a = ZipArchive::new(Cursor::new(bytes)).unwrap();
+    let mut out = Vec::new();
+    a.by_name(name).unwrap().read_to_end(&mut out).unwrap();
+    out
+}
+
+/// A 2×2 RGBA PNG carrying an ICC profile of `len` zero bytes (compressed in the file).
+fn png_with_icc_profile(len: usize) -> Vec<u8> {
+    let mut png = Vec::new();
+    let mut encoder = image::codecs::png::PngEncoder::new(&mut png);
+    image::ImageEncoder::set_icc_profile(&mut encoder, vec![0; len]).unwrap();
+    encoder
+        .write_image(&[255; 16], 2, 2, image::ExtendedColorType::Rgba8)
+        .unwrap();
+    png
+}
+
+#[test]
+fn a_compressed_icc_profile_cannot_allocate_beyond_the_slack() {
+    use image::ImageDecoder as _;
+    // Under a megabyte in the file, 64 MiB once inflated: the png crate's own budget stops
+    // inflating it at DECODE_SLACK, so the profile is dropped (png ignores that error).
+    let bomb = png_with_icc_profile(64 << 20);
+    assert!(bomb.len() < 1 << 20, "{} bytes", bomb.len());
+    let started = std::time::Instant::now();
+    let mut decoder = png_decoder(BASE, &bomb).unwrap();
+    assert_eq!(decoder.icc_profile().unwrap(), None);
+    assert!(decode_png(BASE, &bomb, Fit::Exact((2, 2))).is_ok());
+    assert!(started.elapsed() < std::time::Duration::from_secs(10));
+    // A profile within the slack is still read.
+    let small = png_with_icc_profile(4096);
+    let mut decoder = png_decoder(BASE, &small).unwrap();
+    assert_eq!(decoder.icc_profile().unwrap().map(|p| p.len()), Some(4096));
+}
+
+#[test]
+fn images_larger_than_the_slack_still_decode() {
+    // 2100 × 2100 RGBA is about 17 MiB, more than DECODE_SLACK: the pixels are not part of the
+    // png crate's own budget.
+    let img = base(2100, 2100);
+    let png = encode_png(&img).unwrap();
+    let back = decode_png(BASE, &png, Fit::Exact((2100, 2100))).unwrap();
+    assert_eq!(back, img);
+}
