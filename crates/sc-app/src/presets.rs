@@ -8,6 +8,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use sc_core::{Color, Object, ObjectKind, Rect, Style, StyleSlot};
 use serde::{Deserialize, Serialize};
@@ -193,25 +194,53 @@ impl Presets {
         serde_json::to_string_pretty(&file).unwrap_or_default()
     }
 
-    /// Writes the presets to `path` on a background thread (temp file, then rename).
+    /// Writes the presets to `path` on a background thread. Saves are serialised and only the
+    /// newest JSON for a path is written, so overlapping changes cannot truncate or reorder the file.
     pub fn save(&self, path: PathBuf) {
-        let json = self.to_json();
+        queue_latest(path.clone(), self.to_json());
         let spawned = std::thread::Builder::new()
             .name("save-presets".into())
-            .spawn(move || {
-                let tmp = path.with_extension("json.part");
-                let written = path
-                    .parent()
-                    .map_or(Ok(()), std::fs::create_dir_all)
-                    .and_then(|()| std::fs::write(&tmp, json))
-                    .and_then(|()| std::fs::rename(&tmp, &path));
-                if let Err(e) = written {
-                    tracing::warn!(path = %path.display(), error = %e, "could not save presets");
-                }
-            });
+            .spawn(move || write_latest(&path));
         if let Err(e) = spawned {
             tracing::warn!(error = %e, "could not save presets");
         }
+    }
+}
+
+/// The newest unwritten JSON per path.
+static PENDING: Mutex<BTreeMap<PathBuf, String>> = Mutex::new(BTreeMap::new());
+/// Held while writing, so two saves never touch the file at once.
+static WRITING: Mutex<()> = Mutex::new(());
+
+fn queue_latest(path: PathBuf, json: String) {
+    PENDING
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(path, json);
+}
+
+/// Writes the newest queued JSON for `path` (nothing if a later save already wrote it).
+fn write_latest(path: &Path) {
+    let _writing = WRITING
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(json) = PENDING
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(path)
+    else {
+        return;
+    };
+    let written = path
+        .parent()
+        .map_or(Ok(()), std::fs::create_dir_all)
+        .and_then(|()| {
+            sc_format::atomic::write_replace(path, |w| {
+                std::io::Write::write_all(w, json.as_bytes())
+            })
+        });
+    if let Err(e) = written {
+        tracing::warn!(path = %path.display(), error = %e, "could not save presets");
     }
 }
 
@@ -248,6 +277,23 @@ mod tests {
             partial.of(StyleSlot::Arrow),
             Presets::default().of(StyleSlot::Arrow)
         );
+    }
+
+    #[test]
+    fn overlapping_saves_write_only_the_newest_and_leave_no_temp_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("presets.json");
+        let mut p = Presets::default();
+        queue_latest(path.clone(), p.to_json());
+        p.remove(StyleSlot::Shape, 0);
+        queue_latest(path.clone(), p.to_json());
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                s.spawn(|| write_latest(&path));
+            }
+        });
+        assert_eq!(Presets::load(&path), p);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     #[test]

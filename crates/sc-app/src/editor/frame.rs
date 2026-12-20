@@ -5,10 +5,10 @@ use eframe::egui::{
     self, Color32, ColorImage, Pos2, Rect, TextureHandle, TextureOptions, Ui, pos2, vec2,
 };
 use sc_core::effects::{
-    MAX_BORDER, MAX_OUTPUT_PIXELS, MAX_OUTPUT_SIDE, MAX_PADDING, MAX_SHADOW_BLUR,
-    MAX_SHADOW_OFFSET, MAX_TORN_DEPTH, SCALE_RANGE,
+    self, MAX_BORDER, MAX_OUTPUT_SIDE, MAX_PADDING, MAX_SHADOW_BLUR, MAX_SHADOW_OFFSET,
+    MAX_TORN_DEPTH, SCALE_RANGE,
 };
-use sc_core::{Border, Color, Effects, Padding, Shadow, TornEdge};
+use sc_core::{Border, Color, Document, Effects, Padding, Shadow, TornEdge};
 
 use super::state::{EditorState, SWATCHES};
 use super::widgets::{swatch, toggle};
@@ -45,18 +45,51 @@ impl Editor {
     }
 }
 
-/// The scale that makes the visible area `w` pixels wide, within the allowed range and output
-/// limits.
-fn scale_for_width(st: &EditorState, w: f32) -> f32 {
-    let (_, _, vw, vh) = st.doc().visible_pixels();
+/// True when exporting `doc`'s whole canvas at `scale` with `fx` stays within the output limits
+/// (the same test as `Document::frame_is_valid`).
+fn scale_fits(doc: &Document, fx: &Effects, scale: f32) -> bool {
+    if scale <= 1.0 && fx.is_none() {
+        return true;
+    }
+    let [top, right, bottom, left] = fx.margins();
+    effects::output_fits(
+        u64::from(effects::scaled(doc.canvas.width, scale)) + u64::from(left) + u64::from(right),
+        u64::from(effects::scaled(doc.canvas.height, scale)) + u64::from(top) + u64::from(bottom),
+    )
+}
+
+/// The scale that makes the visible area `w` pixels wide, within the allowed range and the
+/// output limits of the whole canvas with the effects' margins.
+fn scale_for_width(doc: &Document, fx: &Effects, w: f32) -> f32 {
+    let (_, _, vw, _) = doc.visible_pixels();
     #[allow(clippy::cast_precision_loss)]
-    let (vw, vh) = (vw.max(1) as f32, vh.max(1) as f32);
+    let want = (w / vw.max(1) as f32).clamp(*SCALE_RANGE.start(), *SCALE_RANGE.end());
+    if scale_fits(doc, fx, want) {
+        return want;
+    }
+    // The largest scale that fits, by bisection (the fit is monotonic in the scale).
+    let (mut lo, mut hi) = (*SCALE_RANGE.start(), want);
+    for _ in 0..24 {
+        let mid = f32::midpoint(lo, hi);
+        if scale_fits(doc, fx, mid) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    lo
+}
+
+/// A preview scale at most `k` that makes a `w` x `h` preview fit in a texture of `max_side`
+/// pixels, or `None` when it already fits.
+fn shrunk_k(k: f32, w: u32, h: u32, max_side: u32) -> Option<f32> {
+    let big = w.max(h);
+    if big <= max_side {
+        return None;
+    }
     #[allow(clippy::cast_precision_loss)]
-    let side = MAX_OUTPUT_SIDE as f32;
-    #[allow(clippy::cast_precision_loss)]
-    let area = MAX_OUTPUT_PIXELS as f32;
-    let max = (side / vw).min(side / vh).min((area / (vw * vh)).sqrt());
-    (w / vw).clamp(*SCALE_RANGE.start(), SCALE_RANGE.end().min(max))
+    let f = max_side.saturating_sub(2).max(1) as f32 / big as f32;
+    Some(k * f)
 }
 
 fn colour_row(ui: &mut Ui, id: &str, c: &mut Color, transparent: bool) {
@@ -83,7 +116,11 @@ fn colour_row(ui: &mut Ui, id: &str, c: &mut Color, transparent: bool) {
 fn slider(ui: &mut Ui, label: &str, v: &mut u32, max: u32) -> bool {
     let name = ui.label(label);
     let r = ui
-        .add(egui::Slider::new(v, 0..=max).suffix(" px"))
+        .add(
+            egui::Slider::new(v, 0..=max)
+                .clamping(egui::SliderClamping::Edits)
+                .suffix(" px"),
+        )
         .labelled_by(name.id);
     ui.end_row();
     r.dragged()
@@ -104,12 +141,13 @@ fn frame_controls(ui: &mut Ui, st: &mut EditorState) {
         let r = ui.add(
             egui::DragValue::new(&mut w)
                 .range(1..=MAX_OUTPUT_SIDE)
+                .clamp_existing_to_range(false)
                 .suffix(" px"),
         );
         merge |= r.dragged();
         #[allow(clippy::cast_precision_loss)]
-        if w != out.width {
-            scale = Some(scale_for_width(st, w as f32));
+        if r.changed() && w != out.width {
+            scale = Some(scale_for_width(st.doc(), &fx, w as f32));
         }
         ui.label(format!("× {} px", out.height));
     });
@@ -118,7 +156,7 @@ fn frame_controls(ui: &mut Ui, st: &mut EditorState) {
             if ui.button(label).clicked() {
                 #[allow(clippy::cast_precision_loss)]
                 let w = vw as f32 * s;
-                scale = Some(scale_for_width(st, w));
+                scale = Some(scale_for_width(st.doc(), &fx, w));
             }
         }
     });
@@ -199,7 +237,11 @@ fn frame_controls(ui: &mut Ui, st: &mut EditorState) {
                     let name = ui.label(label);
                     let lim = MAX_SHADOW_OFFSET.min(40);
                     merge |= ui
-                        .add(egui::Slider::new(v, -lim..=lim).suffix(" px"))
+                        .add(
+                            egui::Slider::new(v, -lim..=lim)
+                                .clamping(egui::SliderClamping::Edits)
+                                .suffix(" px"),
+                        )
                         .labelled_by(name.id)
                         .dragged();
                     ui.end_row();
@@ -207,7 +249,7 @@ fn frame_controls(ui: &mut Ui, st: &mut EditorState) {
                 let mut a = u32::from(s.color.a);
                 let name = ui.label("Strength");
                 merge |= ui
-                    .add(egui::Slider::new(&mut a, 20..=255))
+                    .add(egui::Slider::new(&mut a, 20..=255).clamping(egui::SliderClamping::Edits))
                     .labelled_by(name.id)
                     .dragged();
                 s.color.a = u8::try_from(a).unwrap_or(255);
@@ -222,8 +264,16 @@ fn frame_controls(ui: &mut Ui, st: &mut EditorState) {
     };
     ui.separator();
     ui.label(format!("Export size {} × {} px", size.width, size.height));
+    let refused = ui.make_persistent_id("frame-refused");
     if (fx, scale) != (st.doc().effects, st.doc().scale) {
-        st.set_frame(fx, scale, merge);
+        let ok = st.set_frame(fx, scale, merge);
+        ui.data_mut(|d| d.insert_temp(refused, !ok));
+    }
+    if ui.data(|d| d.get_temp::<bool>(refused)).unwrap_or(false) {
+        ui.colored_label(
+            ui.visuals().warn_fg_color,
+            "That would make the export too large, so it was not applied.",
+        );
     }
 }
 
@@ -250,16 +300,33 @@ pub fn refresh_preview(
     if preview.as_ref().is_some_and(|p| p.key == key) {
         return;
     }
-    let Some((pm, origin)) = sc_render::effects::preview(
-        out.width,
-        out.height,
-        &doc.effects,
-        k,
-        Color::rgb(bg[0], bg[1], bg[2]),
-    ) else {
+    let max_side = u32::try_from(ctx.input(|i| i.max_texture_side)).unwrap_or(u32::MAX);
+    let render = |k: f32| {
+        sc_render::effects::preview(
+            out.width,
+            out.height,
+            &doc.effects,
+            k,
+            Color::rgb(bg[0], bg[1], bg[2]),
+        )
+    };
+    let (mut k_used, mut rendered) = (k, render(k));
+    // A preview wider than the GPU's texture limit would fail validation: render it smaller.
+    for _ in 0..3 {
+        let Some((pm, _)) = &rendered else { break };
+        let Some(smaller) = shrunk_k(k_used, pm.width(), pm.height(), max_side) else {
+            break;
+        };
+        tracing::info!(max_side, "effects preview shrunk to fit the texture limit");
+        k_used = smaller;
+        rendered = render(k_used);
+    }
+    let Some((pm, origin)) = rendered.filter(|(pm, _)| pm.width().max(pm.height()) <= max_side)
+    else {
         *preview = None;
         return;
     };
+    let k = k_used;
     let image =
         ColorImage::from_rgba_premultiplied([pm.width() as usize, pm.height() as usize], pm.data());
     let size = (pm.width(), pm.height());
@@ -303,5 +370,52 @@ impl FramePreview {
             Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)),
             Color32::WHITE,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sc_core::Size;
+
+    fn doc(w: u32, h: u32) -> Document {
+        Document::new(Size::new(w, h))
+    }
+
+    #[test]
+    fn scale_limit_uses_the_whole_canvas_not_the_crop() {
+        let mut d = doc(10_000, 1000);
+        d.crop = Some(sc_core::Rect::new(0.0, 0.0, 3000.0, 1000.0));
+        let s = scale_for_width(&d, &Effects::default(), 6000.0);
+        assert!(s < 2.0, "200% would need a 20,000 px canvas: {s}");
+        let mut applied = d.clone();
+        applied.scale = Some(s);
+        assert!(applied.frame_is_valid());
+    }
+
+    #[test]
+    fn scale_limit_leaves_room_for_the_effect_margins() {
+        let d = doc(6000, 4000);
+        let fx = Effects {
+            padding: Some(Padding {
+                size: 400,
+                color: Color::WHITE,
+            }),
+            ..Effects::default()
+        };
+        let s = scale_for_width(&d, &fx, 1e6);
+        let mut applied = d.clone();
+        (applied.effects, applied.scale) = (fx, Some(s));
+        assert!(applied.frame_is_valid(), "{s}");
+        assert!(s > 1.0 && s < *SCALE_RANGE.end());
+        // An ordinary request is untouched.
+        assert!((scale_for_width(&d, &fx, 3000.0) - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn preview_shrinks_only_when_over_the_texture_limit() {
+        assert_eq!(shrunk_k(1.0, 8000, 4000, 8192), None);
+        let k = shrunk_k(1.0, 8600, 4000, 8192).unwrap();
+        assert!(k < 1.0 && 8600.0 * k <= 8192.0);
     }
 }

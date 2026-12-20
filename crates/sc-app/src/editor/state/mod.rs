@@ -15,7 +15,9 @@ mod tools;
 
 pub use create::{simplify, source_for_zoom, zoom_of};
 pub use handles::{Handle, drag_handle, handles, hits};
-pub use text::{DEFAULT_CALLOUT_WIDTH, DEFAULT_TEXT_WIDTH, TextEdit, default_tail, fit_text};
+pub use text::{
+    DEFAULT_CALLOUT_WIDTH, DEFAULT_TEXT_WIDTH, TextEdit, callout_height, default_tail, fit_text,
+};
 pub use tools::{BLUR_RANGE, SWATCHES, Tool, ToolOptions, ToolStyles, ZOOM_RANGE};
 
 /// What the current pointer drag is doing.
@@ -324,10 +326,16 @@ impl EditorState {
 
     /// Sets the document's effects and output scale (Image size and Effects). `merge` folds
     /// slider drags into one undo step. Values out of range are refused.
-    pub fn set_frame(&mut self, effects: sc_core::Effects, scale: Option<f32>, merge: bool) {
+    pub fn set_frame(
+        &mut self,
+        effects: sc_core::Effects,
+        scale: Option<f32>,
+        merge: bool,
+    ) -> bool {
         if (effects, scale) != (self.doc.effects, self.doc.scale) {
-            self.exec(Command::Frame { effects, scale }, merge);
+            return self.exec(Command::Frame { effects, scale }, merge);
         }
+        true
     }
 
     /// Removes the crop so the whole image shows again.
@@ -417,7 +425,11 @@ impl EditorState {
                 rect,
                 circle,
             } => {
-                *source = source_for_zoom(*source, *rect, opts.zoom);
+                // Only a changed zoom moves the source; a lens resized by its handles has a
+                // different aspect from its source, and a shape toggle must not reshape it.
+                if (opts.zoom - zoom_of(*source, *rect)).abs() > 1e-3 {
+                    *source = source_for_zoom(*source, *rect, opts.zoom);
+                }
                 *circle = opts.circle;
             }
             ObjectKind::Step {
@@ -593,7 +605,7 @@ impl EditorState {
         let was_editing = self.text_edit.is_some();
         self.commit_text();
         self.history.seal();
-        if was_editing && self.tool == Tool::Text {
+        if was_editing && matches!(self.tool, Tool::Text | Tool::Callout) {
             // This click only finishes the text box.
             self.gesture = Some(Gesture::Idle);
             return;

@@ -28,9 +28,9 @@ use tiny_skia::{
 use crate::PixelRect;
 
 /// Weakest blur radius drawn, in px; weaker settings are raised to it.
-pub const MIN_BLUR: f32 = 4.0;
+pub const MIN_BLUR: f32 = 10.0;
 /// Smallest pixelate block drawn, in px.
-pub const MIN_BLOCK: f32 = 4.0;
+pub const MIN_BLOCK: f32 = 8.0;
 /// Largest magnification drawn.
 pub const MAX_ZOOM: f32 = 32.0;
 /// Patches kept by a [`Patches`] cache, and the most bytes they may hold together.
@@ -80,7 +80,9 @@ impl BlurSpec {
 type Patch = (BlurSpec, Arc<Pixmap>);
 
 /// A small cache of computed redaction patches, so dragging other objects (or the canvas
-/// re-rendering) does not blur the same area again. One cache belongs to one base image.
+/// re-rendering) does not blur the same area again. One cache belongs to one base image: the
+/// key is the redaction's parameters only, not the base's identity, so a caller that swaps the
+/// base image must make a new cache (the editor and flatten each hold one per base).
 #[derive(Debug, Default, Clone)]
 pub struct Patches {
     inner: Arc<Mutex<Vec<Patch>>>,

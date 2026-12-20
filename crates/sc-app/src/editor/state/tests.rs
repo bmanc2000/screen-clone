@@ -561,3 +561,58 @@ fn the_picker_puts_a_colour_into_the_previous_tool_and_returns_to_it() {
         Color::rgb(1, 2, 3)
     );
 }
+
+#[test]
+fn clicking_away_from_a_callout_edit_only_finishes_it() {
+    let mut e = editor();
+    e.set_tool(Tool::Callout);
+    drag(&mut e, Point::new(100.0, 100.0), Point::new(300.0, 140.0));
+    e.text_edit_mut().unwrap().text = "Hi".into();
+    e.pointer_down(Point::new(600.0, 400.0), 1.0);
+    e.pointer_up();
+    assert_eq!(e.doc().objects.len(), 1, "the text was committed");
+    assert!(e.text_edit().is_none(), "no new empty callout opened");
+    // The next click starts a new one as usual.
+    e.pointer_down(Point::new(600.0, 400.0), 1.0);
+    e.pointer_up();
+    assert!(e.text_edit().is_some());
+}
+
+#[test]
+fn magnifier_options_keep_the_source_unless_the_zoom_changes() {
+    let mut e = editor();
+    e.set_tool(Tool::Magnify);
+    drag(&mut e, Point::new(10.0, 10.0), Point::new(50.0, 50.0));
+    // Resize the lens so its aspect differs from the source's.
+    let mut o = e.doc().objects[0].clone();
+    let ObjectKind::Magnify { source, rect, .. } = &mut o.kind else {
+        panic!()
+    };
+    *rect = Rect::new(10.0, 10.0, 80.0, 40.0);
+    let (source, rect) = (*source, *rect);
+    e.exec(Command::Replace { objects: vec![o] }, false);
+    e.select(Some(e.doc().objects[0].id));
+    let mut opts = e.current_options();
+    opts.circle = !opts.circle;
+    e.set_options(opts, false);
+    let ObjectKind::Magnify {
+        source: s2,
+        rect: r2,
+        circle,
+    } = e.doc().objects[0].kind
+    else {
+        panic!()
+    };
+    assert_eq!(
+        (s2, r2),
+        (source, rect),
+        "toggling the shape leaves both alone"
+    );
+    assert_eq!(circle, opts.circle);
+    opts.zoom = 4.0;
+    e.set_options(opts, false);
+    let ObjectKind::Magnify { source: s3, .. } = e.doc().objects[0].kind else {
+        panic!()
+    };
+    assert!((zoom_of(s3, rect) - 4.0).abs() < 1e-4);
+}

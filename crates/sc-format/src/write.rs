@@ -13,8 +13,9 @@ use super::existing::{Existing, Source};
 use super::read::Archive;
 use super::{
     BASE, Contents, DOCUMENT, EXTENSION, FLATTENED, FORMAT_VERSION, MANIFEST, MAX_ASSET_BYTES,
-    MAX_CARRY_BYTES, MAX_ENTRIES, METADATA, Manifest, THUMBNAIL, asset_hash, asset_name, atomic,
-    encode_png, io_err, is_hash, json, referenced_assets, sha256_hex, thumbnail,
+    MAX_CARRY_BYTES, MAX_ENTRIES, METADATA, Manifest, RENDERER_LEVEL, THUMBNAIL, asset_hash,
+    asset_name, atomic, encode_png, io_err, is_hash, json, referenced_assets, sha256_hex,
+    thumbnail,
 };
 use super::{FormatError, Result};
 
@@ -182,6 +183,7 @@ pub(super) fn write_archive<W: Write + Seek>(
         format_version: FORMAT_VERSION,
         app_version: env!("CARGO_PKG_VERSION").to_owned(),
         parts,
+        renderer: RENDERER_LEVEL,
     };
 
     let deflated = SimpleFileOptions::default()

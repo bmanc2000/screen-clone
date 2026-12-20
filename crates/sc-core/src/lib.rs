@@ -73,7 +73,14 @@ pub enum ValidationError {
     BadScale(f32),
     #[error("an effect or the image size is out of range")]
     BadEffects,
+    #[error("the document has {0} objects; at most {MAX_OBJECTS} are supported")]
+    TooManyObjects(usize),
 }
+
+/// Most objects (known and unknown) one document may hold. Each blur or magnifier costs a pass
+/// over the base image, so a crafted file with a huge count could otherwise hang or exhaust
+/// memory on open or when its thumbnail is rendered.
+pub const MAX_OBJECTS: usize = 5_000;
 
 /// One capture and its annotations.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -236,6 +243,10 @@ impl Document {
         if self.crop.is_some_and(|c| !c.is_valid()) {
             return Err(ValidationError::BadCrop);
         }
+        let count = self.objects.len() + self.unknown_objects.len();
+        if count > MAX_OBJECTS {
+            return Err(ValidationError::TooManyObjects(count));
+        }
         if let Some(o) = self.objects.iter().find(|o| !o.is_valid()) {
             return Err(ValidationError::BadGeometry(o.id));
         }
@@ -393,6 +404,22 @@ mod tests {
             shape: ShapeKind::Rectangle,
         }));
         d
+    }
+
+    #[test]
+    fn object_count_is_capped() {
+        let mut d = Document::new(Size::new(100, 50));
+        let o = Object::new(ObjectKind::Highlight {
+            rect: Rect::new(0.0, 0.0, 5.0, 5.0),
+        });
+        d.objects = vec![o; MAX_OBJECTS];
+        assert_eq!(d.validate(), Ok(()));
+        d.objects.push(d.objects[0].clone());
+        assert_eq!(
+            d.validate(),
+            Err(ValidationError::TooManyObjects(MAX_OBJECTS + 1))
+        );
+        assert!(d.to_json().is_err());
     }
 
     #[test]

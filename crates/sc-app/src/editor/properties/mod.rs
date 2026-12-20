@@ -237,8 +237,11 @@ fn style_section(
             }
             if c.opacity {
                 let mut pct = s.opacity * 100.0;
+                let before_pct = pct;
                 merge |= slider_row(ui, "Opacity", &mut pct, 10.0..=100.0, "%");
-                s.opacity = pct / 100.0;
+                if (pct - before_pct).abs() > 1e-6 {
+                    s.opacity = pct / 100.0;
+                }
             }
             if slot == StyleSlot::Arrow {
                 arrow_rows(ui, st, &mut s, selected);
@@ -339,6 +342,7 @@ pub(super) fn slider_row(
                 .add(
                     egui::Slider::new(value, range)
                         .step_by(1.0)
+                        .clamping(egui::SliderClamping::Edits)
                         .show_value(false)
                         .trailing_fill(true),
                 )

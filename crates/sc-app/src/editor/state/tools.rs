@@ -139,7 +139,7 @@ impl ToolStyles {
 /// Default blur radius and pixelate block size, in px.
 pub const DEFAULT_BLUR: f32 = 12.0;
 /// Strength range offered in the properties panel.
-pub const BLUR_RANGE: std::ops::RangeInclusive<f32> = 4.0..=60.0;
+pub const BLUR_RANGE: std::ops::RangeInclusive<f32> = 10.0..=60.0;
 /// Magnification range offered in the properties panel.
 pub const ZOOM_RANGE: std::ops::RangeInclusive<f32> = 1.5..=8.0;
 

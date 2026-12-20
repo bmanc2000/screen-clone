@@ -86,7 +86,7 @@ sc-app ──┬──> sc-capture ──┐
 A ZIP archive (PNG entries stored, JSON deflated):
 
 ```
-manifest.json     formatVersion, appVersion, part list
+manifest.json     formatVersion, appVersion, renderer level, part list
 document.json     document id, canvas size, crop, effects, objects in z-order
 metadata.json     capture time, source app, window title, URL, monitor, DPI
 base.png          original pixels, never modified
@@ -117,7 +117,7 @@ assets/<sha256>.png   cursor and any other bitmap object
   font size up to 1,000, spotlight darkness 0–1, padding up to 1,000 px, border 200, torn
   depth 100, shadow blur 100 and offset ±100, scale 0.05–8; with any effect or an upscale the
   whole canvas's export must fit 16,384 px a side and 64 MP. The renderer clamps further
-  (blur at least 4 px, magnification at most 32×).
+  (blur at least 10 px, pixelate blocks at least 8 px, magnification at most 32×; a document holds at most 5,000 objects).
 - **Redaction.** Blur and pixelate patches are computed from the base, snapped outwards to
   whole pixels and drawn opaque whatever the object's opacity; every pixelate block averages a
   full block-sized window; magnifiers sample the base with every visible redaction applied. So
@@ -128,7 +128,10 @@ assets/<sha256>.png   cursor and any other bitmap object
 - `formatVersion` major bumps are rejected with a clear error; unknown fields within a major are
   ignored. Saves are atomic (temp file in the same folder, then rename).
 - `manifest.json` has its own `formatVersion` (archive layout, currently 1) besides
-  `document.json`'s; both are checked. Unknown entries are ignored.
+  `document.json`'s; both are checked. Unknown entries are ignored. `renderer` is the level of
+  the build that wrote `flattened.png` and the thumbnail (`sc_format::RENDERER_LEVEL`, 2 from M4);
+  Copy, Export and thumbnails use the stored renders only when it is at least this build's level
+  (a missing stamp counts as 0), and otherwise render the document again.
 - `metadata.json` also holds the library's `tags` and `favorite`, so they live in the file and
   survive an index rebuild. A tag or favourite change rewrites only `metadata.json`, copying
   the other entries raw. Saving from the editor keeps the tags and favourite already in the
@@ -290,3 +293,8 @@ assets/<sha256>.png   cursor and any other bitmap object
 | 2026-12-20 | Strong blurs run on a box-averaged copy; `sc-render` is opt-level 2 in dev | A 1080p blur took over a second unoptimised; now 72 ms uncached, ~11 ms cached at 4K |
 | 2026-12-20 | Pen strokes are collected outside the document and inserted once on release | Replacing a growing point list per move is quadratic |
 | 2026-12-19 | When the output worker stops, saves waiting for a result become failed and captures in flight are reported lost; `snapshot` checks the worker is alive before freezing | Nothing would ever report on them, and a capture must be refused before the user frames it, not after |
+| 2026-12-20 | `manifest.json` carries `renderer: 2`, written by every save; stored `flattened.png` and thumbnail are trusted only at that level or above, else the document is rendered again. No format major bump | An older build re-saving an M4 file writes placeholder blurs over the original text and no stamp; those renders must never reach Copy or Export. Older builds still open M4 files (accepted), but their renders are ignored |
+| 2026-12-20 | Blur floor 10 px, pixelate floor 8 px (lower stored values are raised when rendering, not rejected); at most 5,000 objects per document | 4 px left text legible; each blur or magnifier costs a pass over the base, so a crafted object count must not hang or exhaust memory |
+| 2026-12-20 | An editor layer wider than the GPU texture limit is drawn downscaled, never dropped; the effects preview likewise | A dropped layer would hide every blur on the canvas |
+| 2026-12-20 | Presets save through one serialised writer that writes only the newest JSON per path, via `atomic::write_replace`; egui sliders and drag values use `SliderClamping::Edits` / `clamp_existing_to_range(false)` and act only when changed | Overlapping saves could truncate `presets.json`; clamping an existing value to a UI range rewrote documents just by opening a window or selecting an object |
+| 2026-12-20 | `Patches` is keyed by redaction parameters only, not base identity | Sound because each base image owns one cache; a caller that swaps the base must make a new one (commented in `redact.rs`) |

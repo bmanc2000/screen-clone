@@ -299,17 +299,9 @@ impl Editor {
             return;
         };
         let h = if callout {
-            super::state::fit_text(
-                Object::new(sc_core::ObjectKind::Callout {
-                    rect,
-                    text: text.clone(),
-                    tail: sc_core::Point::default(),
-                }),
-                &open.state.measurer(),
-            )
-            .bounds()
-            .height
-            .max(rect.height)
+            // Measured with the callout's own font, so a larger size does not spill out.
+            super::state::callout_height(&open.state.measurer(), &style, &text, rect.width)
+                .max(rect.height)
         } else {
             open.state.measure(&style, &text, rect.width).1
         };
@@ -430,8 +422,25 @@ fn refresh_layers(
     let scale_key = scale.to_bits();
     let in_static = |o: &Object| !o.hidden && Some(o.id) != skip && Some(o.id) != active;
 
-    let fresh = layers.static_key.as_ref().is_some_and(|(objs, k)| {
-        *k == scale_key && objs.iter().eq(doc.objects.iter().filter(|o| in_static(o)))
+    // A magnifier in the static layer samples the base through the visible blurs, so while it
+    // is there the blur set (including one being dragged) is part of the key.
+    let has_magnifier = doc
+        .objects
+        .iter()
+        .any(|o| in_static(o) && matches!(o.kind, sc_core::ObjectKind::Magnify { .. }));
+    let blurs: Vec<Object> = if has_magnifier {
+        doc.objects
+            .iter()
+            .filter(|o| !o.hidden && matches!(o.kind, sc_core::ObjectKind::Blur { .. }))
+            .cloned()
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let fresh = layers.static_key.as_ref().is_some_and(|(objs, b, k)| {
+        *k == scale_key
+            && *b == blurs
+            && objs.iter().eq(doc.objects.iter().filter(|o| in_static(o)))
     });
     if !fresh {
         let objs: Vec<Object> = doc
@@ -447,10 +456,11 @@ fn refresh_layers(
             .and_then(|r| PixelRect::covering(r, w, h));
         let old = layers.static_layer.take();
         layers.static_layer = area.and_then(|a| {
+            let scale = fit_scale(a, scale, max_texture(ctx));
             let pm = sc_render::render_region(doc, pixels, a, scale, fonts, patches, &in_static)?;
             upload(ctx, "editor-static", old, &pm, a, scale)
         });
-        layers.static_key = Some((objs, scale_key));
+        layers.static_key = Some((objs, blurs, scale_key));
     }
 
     let Some(o) = active.and_then(|id| doc.object(id)).filter(|o| !o.hidden) else {
@@ -467,10 +477,36 @@ fn refresh_layers(
     let all = |x: &Object| !x.hidden && Some(x.id) != skip;
     let old = layers.active.take();
     layers.active = PixelRect::covering(sc_render::paint_bounds(o), w, h).and_then(|a| {
+        let scale = fit_scale(a, scale, max_texture(ctx));
         let pm = sc_render::render_region(doc, pixels, a, scale, fonts, patches, &all)?;
         upload(ctx, "editor-active", old, &pm, a, scale)
     });
     layers.active_key = Some(key);
+}
+
+/// The GPU's largest texture side.
+fn max_texture(ctx: &egui::Context) -> usize {
+    ctx.input(|i| i.max_texture_side)
+}
+
+/// `scale`, lowered if needed so a layer covering `area` fits a texture of `max` pixels. A
+/// layer is drawn smaller rather than dropped: a dropped layer would hide every blur in it.
+fn fit_scale(area: PixelRect, scale: f32, max: usize) -> f32 {
+    #[allow(clippy::cast_precision_loss)]
+    let big = area.width.max(area.height) as f32;
+    #[allow(clippy::cast_precision_loss)]
+    let limit = max.saturating_sub(2).max(1) as f32 / big.max(1.0);
+    if limit < scale {
+        tracing::warn!(
+            ?area,
+            max,
+            scale = limit,
+            "annotation layer drawn smaller to fit the GPU texture limit"
+        );
+        limit
+    } else {
+        scale
+    }
 }
 
 /// Puts a rendered tile into a texture, reusing `old`'s texture when there is one.
@@ -488,7 +524,7 @@ fn upload(
         tracing::warn!(
             ?area,
             max,
-            "annotation layer exceeds the GPU texture limit; not drawn"
+            "annotation layer exceeds the GPU texture limit; not drawn (fit_scale should prevent this)"
         );
         return None;
     }
@@ -511,4 +547,23 @@ fn upload(
             area: rect,
         },
     })
+}
+
+#[cfg(test)]
+mod layer_tests {
+    use super::*;
+
+    #[test]
+    fn oversized_layers_are_scaled_down_not_dropped() {
+        let area = PixelRect {
+            x: 0,
+            y: 0,
+            width: 20_000,
+            height: 500,
+        };
+        let s = fit_scale(area, 1.0, 8192);
+        assert!(s < 1.0 && 20_000.0 * s <= 8192.0);
+        let small = PixelRect { width: 100, ..area };
+        assert!((fit_scale(small, 0.5, 8192) - 0.5).abs() < f32::EPSILON);
+    }
 }

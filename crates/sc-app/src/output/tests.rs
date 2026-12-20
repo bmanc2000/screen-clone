@@ -628,6 +628,58 @@ fn exports_render_the_document_when_flattened_png_is_missing_or_broken() {
     }
 }
 
+/// Rewrites `manifest.json` of the `.scln` at `path` without its `renderer` stamp, as an older
+/// build would leave it.
+fn drop_renderer_stamp(path: &Path) {
+    use std::io::Read as _;
+    let bytes = std::fs::read(path).unwrap();
+    let mut src = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
+    let mut out = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    for i in 0..src.len() {
+        let mut e = src.by_index(i).unwrap();
+        let name = e.name().unwrap().into_owned();
+        let mut data = Vec::new();
+        e.read_to_end(&mut data).unwrap();
+        if name == sc_format::MANIFEST {
+            let mut v: serde_json::Value = serde_json::from_slice(&data).unwrap();
+            assert!(v.as_object_mut().unwrap().remove("renderer").is_some());
+            data = serde_json::to_vec(&v).unwrap();
+        }
+        out.start_file(name, zip::write::SimpleFileOptions::default())
+            .unwrap();
+        out.write_all(&data).unwrap();
+    }
+    std::fs::write(path, out.finish().unwrap().into_inner()).unwrap();
+}
+
+#[test]
+fn a_flattened_png_without_the_renderer_stamp_is_not_trusted() {
+    let dir = tempfile::tempdir().unwrap();
+    let w = worker(dir.path());
+    let path = w
+        .run(Job::Capture(capture_job()))
+        .opened
+        .unwrap()
+        .path
+        .unwrap();
+    // A stamped file's stored render is used as it is.
+    let fake = RgbaImage::from_pixel(6, 4, image::Rgba([1, 2, 3, 255]));
+    let png = sc_render::encode(&fake, ExportFormat::Png).unwrap();
+    replace_flattened(&path, Some(&png));
+    assert_eq!(
+        w.read_flattened(&path).unwrap().get_pixel(0, 0).0,
+        [1, 2, 3, 255]
+    );
+    // Without the stamp it is rendered again from the document.
+    drop_renderer_stamp(&path);
+    assert_eq!(sc_format::read_flattened(&path).unwrap(), None);
+    assert_eq!(sc_format::read_thumbnail(&path).unwrap(), None);
+    assert_eq!(
+        w.read_flattened(&path).unwrap().get_pixel(0, 0).0,
+        [9, 8, 7, 255]
+    );
+}
+
 #[test]
 fn clipboard_copy_fills_gaps_with_black() {
     let mut img = RgbaImage::from_pixel(2, 1, image::Rgba([200, 100, 50, 255]));

@@ -44,6 +44,11 @@ pub const EXTENSION: &str = "scln";
 
 /// Major version of the archive layout. Readers reject a newer major version.
 pub const FORMAT_VERSION: u32 = 1;
+/// Level of the renderer stamped into `manifest.json` by this build. Raised when a change
+/// means renders written by an older build must not be trusted: 2 is the M4 renderer
+/// (blur, pixelate, magnify, spotlight and effects). An older build opens M4 files and
+/// re-saves them with placeholder renders and no stamp, so those are rendered again.
+pub const RENDERER_LEVEL: u32 = 2;
 
 /// Width of `thumbnail.webp` (narrower images keep their width).
 pub const THUMBNAIL_WIDTH: u32 = 320;
@@ -150,6 +155,19 @@ pub struct Manifest {
     pub app_version: String,
     #[serde(default)]
     pub parts: Vec<String>,
+    /// Renderer level of the build that wrote `flattened.png` and the thumbnail; see
+    /// [`RENDERER_LEVEL`]. Absent (0) in files from builds that predate the stamp.
+    #[serde(default)]
+    pub renderer: u32,
+}
+
+impl Manifest {
+    /// True when the stored renders (`flattened.png`, thumbnail) were made by a renderer at
+    /// least as capable as this build's, so they can be trusted. Otherwise callers render
+    /// the document again.
+    pub fn renders_are_current(&self) -> bool {
+        self.renderer >= RENDERER_LEVEL
+    }
 }
 
 /// Everything needed to save a document, and everything a full read returns.

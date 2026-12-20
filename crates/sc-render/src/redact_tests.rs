@@ -6,6 +6,7 @@ use sc_core::{
     StepSequence, TornEdge,
 };
 
+use crate::redact::{BlurSpec, MIN_BLOCK, MIN_BLUR};
 use crate::{FontBook, Patches, PixelRect, flatten, premultiplied, render_region, to_straight};
 
 /// One-pixel black and white checkerboard: every original pixel is 0 or 255.
@@ -234,4 +235,22 @@ fn highlights_darken_light_pixels_and_lighten_dark_ones() {
         assert_eq!(b > bg, brighter, "{bg} -> {b}");
         assert_ne!(out.get_pixel(5, 5).0[1], bg, "visible on {bg}");
     }
+}
+
+#[test]
+fn strengths_below_the_floors_are_raised_when_rendering() {
+    for (pixelate, floor) in [(false, MIN_BLUR), (true, MIN_BLOCK)] {
+        let weak = Object::new(ObjectKind::Blur {
+            rect: Rect::new(2.0, 2.0, 20.0, 20.0),
+            radius: 1.0,
+            pixelate,
+        });
+        let at_floor = Object::new(ObjectKind::Blur {
+            rect: Rect::new(2.0, 2.0, 20.0, 20.0),
+            radius: floor,
+            pixelate,
+        });
+        assert_eq!(BlurSpec::of(&weak, 64, 64), BlurSpec::of(&at_floor, 64, 64));
+    }
+    assert_eq!((MIN_BLUR, MIN_BLOCK), (10.0, 8.0));
 }

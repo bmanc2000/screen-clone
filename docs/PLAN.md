@@ -461,6 +461,7 @@ Notes:
 - [x] Image size / canvas resize; colour picker
 - [x] Layers list with hide and lock
 - [x] Golden images for every tool in both themes' defaults
+- [ ] Lower flatten peak memory at the 64 MP cap; drop intermediates early (about six full-size buffers are alive at once, ~1.3 GiB; M4 review round 1)
 - [ ] Independent code review; findings addressed
 
 Notes:
@@ -484,7 +485,7 @@ Notes:
   - Pen: points are collected while drawing (shown as a preview; at most 20,000) and become
     one object on release, simplified (Ramer–Douglas–Peucker at half a screen pixel) and drawn
     as quadratic curves through the midpoints.
-  - Blur/pixelate: strength 4–60 px in the panel; patches are computed from the base, snapped
+  - Blur/pixelate: strength 10–60 px in the panel (floors 10 px blur, 8 px pixelate since review round 1); patches are computed from the base, snapped
     outwards to whole pixels and drawn opaque whatever the object's opacity; every pixelate
     block averages a full block-sized window (a test caught 1×1 edge blocks leaking the
     original pixel); strong blurs run on a box-averaged copy and scale back up. Computed

@@ -18,7 +18,12 @@ pub fn list(ui: &mut Ui, t: &Tokens, st: &mut EditorState) {
     let last = objects.len().saturating_sub(1);
     for (i, o) in objects.into_iter().enumerate() {
         let (row, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::click());
-        let label = layer_label(&o);
+        let mut label = layer_label(&o);
+        let hidden_blur = o.hidden && matches!(o.kind, ObjectKind::Blur { .. });
+        if hidden_blur {
+            // A hidden blur is not applied anywhere, so copies and exports show the original.
+            label.push_str(" (not applied)");
+        }
         resp.widget_info(|| {
             egui::WidgetInfo::selected(
                 egui::Role::ListBoxOption,
@@ -79,7 +84,14 @@ pub fn list(ui: &mut Ui, t: &Tokens, st: &mut EditorState) {
             hit
         };
         let (eye, eye_tip) = if o.hidden {
-            (Icon::EyeOff, "Show")
+            (
+                Icon::EyeOff,
+                if hidden_blur {
+                    "Show (hidden: copies and exports show the original)"
+                } else {
+                    "Show"
+                },
+            )
         } else {
             (Icon::Eye, "Hide")
         };

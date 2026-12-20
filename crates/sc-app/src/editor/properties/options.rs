@@ -73,8 +73,11 @@ pub fn section(ui: &mut Ui, t: &Tokens, st: &mut EditorState, slot: StyleSlot) {
             heading(ui, t, "Spotlight");
             egui::Grid::new("spot-grid").num_columns(2).show(ui, |ui| {
                 let mut pct = o.dim * 100.0;
+                let before_pct = pct;
                 merge |= slider_row(ui, "Darkness", &mut pct, 10.0..=95.0, "%");
-                o.dim = pct / 100.0;
+                if (pct - before_pct).abs() > 1e-6 {
+                    o.dim = pct / 100.0;
+                }
             });
         }
         StyleSlot::Magnify => {
@@ -91,12 +94,15 @@ pub fn section(ui: &mut Ui, t: &Tokens, st: &mut EditorState, slot: StyleSlot) {
                     .add(
                         egui::Slider::new(&mut z, range)
                             .step_by(5.0)
+                            .clamping(egui::SliderClamping::Edits)
                             .show_value(false)
                             .trailing_fill(true),
                     )
                     .labelled_by(name.id);
                 merge |= r.dragged();
-                o.zoom = z / 10.0;
+                if r.changed() {
+                    o.zoom = z / 10.0;
+                }
                 ui.end_row();
             });
             ui.label(egui::RichText::new(format!("{:.1}×", o.zoom)).color(t.text_muted));

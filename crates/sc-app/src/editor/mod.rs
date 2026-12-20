@@ -114,7 +114,7 @@ struct Layer {
 struct Layers {
     static_layer: Option<Layer>,
     /// What the static layer was rendered from: the objects it includes and the scale.
-    static_key: Option<(Vec<Object>, u32)>,
+    static_key: Option<(Vec<Object>, Vec<Object>, u32)>,
     active: Option<Layer>,
     /// Revision, scale, active object and the text being edited (left out of the tile).
     active_key: Option<(u64, u32, sc_core::ObjectId, Option<sc_core::ObjectId>)>,

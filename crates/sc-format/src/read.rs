@@ -365,17 +365,21 @@ pub fn read_summary(path: &Path) -> Result<Summary> {
     open(path)?.summary()
 }
 
-/// The bytes of `thumbnail.webp`, or `None` if the file has none.
+/// The bytes of `thumbnail.webp`, or `None` if the file has none or it was written by an older
+/// renderer than this build's (see [`Manifest::renders_are_current`]); callers render again.
 ///
 /// # Errors
 /// When the archive is unreadable, too new, or the entry is over its size limit.
 pub fn read_thumbnail(path: &Path) -> Result<Option<Vec<u8>>> {
     let mut a = open(path)?;
-    a.manifest()?;
+    if !a.manifest()?.renders_are_current() {
+        return Ok(None);
+    }
     a.read(THUMBNAIL, MAX_THUMBNAIL_BYTES)
 }
 
-/// The current render (`flattened.png`), decoded, or `None` if the file has none or its size
+/// The current render (`flattened.png`), decoded, or `None` if the file has none, it was written
+/// by an older renderer than this build's (see [`Manifest::renders_are_current`]), or its size
 /// does not fit what the document renders to (the canvas, or the document's output size when
 /// its image size or effects make that larger, both range-checked in `sc-core`): it is a
 /// cache, so callers render the document instead. The size is checked from the PNG header
@@ -386,7 +390,9 @@ pub fn read_thumbnail(path: &Path) -> Result<Option<Vec<u8>>> {
 /// or invalid.
 pub fn read_flattened(path: &Path) -> Result<Option<RgbaImage>> {
     let mut a = open(path)?;
-    a.manifest()?;
+    if !a.manifest()?.renders_are_current() {
+        return Ok(None);
+    }
     let doc = a.document()?.0;
     let (canvas, out) = (doc.canvas, doc.output_size());
     let Some(bytes) = a.read(FLATTENED, MAX_IMAGE_BYTES)? else {
