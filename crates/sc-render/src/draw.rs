@@ -91,10 +91,9 @@ pub fn object(
         return;
     };
     draw(scratch, o, ts, fonts, src);
-    let blend = if matches!(o.kind, ObjectKind::Highlight { .. }) {
-        BlendMode::Multiply
-    } else {
-        BlendMode::SourceOver
+    let blend = match o.kind {
+        ObjectKind::Highlight { rect } => redact::highlight_blend(rect, src),
+        _ => BlendMode::SourceOver,
     };
     pixmap.draw_pixmap(
         0,
@@ -146,7 +145,7 @@ fn draw(pm: &mut Pixmap, o: &Object, ts: Transform, fonts: &FontBook, src: &Sour
         ObjectKind::Highlight { rect } => {
             if let Some(r) = sk_rect(*rect) {
                 let mut p = paint(Color { a: 255, ..s.stroke });
-                p.blend_mode = BlendMode::Multiply;
+                p.blend_mode = redact::highlight_blend(*rect, src);
                 pm.fill_rect(r, &p, ts, None);
             }
         }

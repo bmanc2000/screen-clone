@@ -382,11 +382,11 @@ mod tests {
         let p = Patches::default();
         let excluded = render_region(&doc, &pm, area, 1.0, &fonts, &p, &|x| x.id != o.id).unwrap();
         assert_eq!(to_straight(&excluded), img, "only the base");
-        // A highlight multiplies onto the real pixels: never brighter than the base.
+        // A highlight blends with the real pixels (this base is dark, so it lightens them).
         let drawn =
             to_straight(&render_region(&doc, &pm, area, 1.0, &fonts, &p, &|_| true).unwrap());
         let (b, d) = (img.get_pixel(15, 3).0, drawn.get_pixel(15, 3).0);
-        assert!(d[0] <= b[0] && d[2] < b[2] && d[3] == 255, "{b:?} -> {d:?}");
+        assert!(d[0] >= b[0] && d[1] > b[1] && d[3] == 255, "{b:?} -> {d:?}");
         assert_eq!(
             drawn,
             flatten(&doc, &img, &fonts).unwrap(),

@@ -382,6 +382,43 @@ pub fn spotlight(pm: &mut Pixmap, o: &Object, ts: Transform, src: &Sources) {
     );
 }
 
+/// How a highlight blends: multiply (a marker on paper) over light pixels, screen (it
+/// lightens) over dark ones, judged from the base's average brightness under `rect`, so it
+/// reads on light and dark screenshots alike.
+pub fn highlight_blend(rect: Rect, src: &Sources) -> BlendMode {
+    let Some(base) = src.base else {
+        return BlendMode::Multiply;
+    };
+    let Some(a) = PixelRect::covering(rect, base.width(), base.height()) else {
+        return BlendMode::Multiply;
+    };
+    // Sample a grid of at most 32 × 32 pixels.
+    let (sx, sy) = ((a.width / 32).max(1), (a.height / 32).max(1));
+    let (mut sum, mut n) = (0u64, 0u64);
+    let data = base.data();
+    let mut y = a.y;
+    while y < a.y + a.height {
+        let mut x = a.x;
+        while x < a.x + a.width {
+            let i = (y as usize * base.width() as usize + x as usize) * 4;
+            let (r, g, b) = (
+                u64::from(data[i]),
+                u64::from(data[i + 1]),
+                u64::from(data[i + 2]),
+            );
+            sum += (r * 299 + g * 587 + b * 114) / 1000;
+            n += 1;
+            x += sx;
+        }
+        y += sy;
+    }
+    if n > 0 && sum / n < 96 {
+        BlendMode::Screen
+    } else {
+        BlendMode::Multiply
+    }
+}
+
 /// Blurs or pixelates `spec.area` of `base`.
 fn compute(base: &Pixmap, spec: BlurSpec) -> Option<Pixmap> {
     let a = spec.area;
@@ -389,7 +426,6 @@ fn compute(base: &Pixmap, spec: BlurSpec) -> Option<Pixmap> {
         return Some(pixelate(base, a, spec.strength()));
     }
     // Sample a margin around the area so its edges blur into their surroundings.
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let box_r = ((spec.strength() / 2.0).round() as u32).max(1);
     let margin = box_r * 3;
     let x0 = a.x.saturating_sub(margin);
@@ -397,18 +433,85 @@ fn compute(base: &Pixmap, spec: BlurSpec) -> Option<Pixmap> {
     let x1 = (a.x + a.width + margin).min(base.width());
     let y1 = (a.y + a.height + margin).min(base.height());
     let (w, h) = (x1 - x0, y1 - y0);
-    let mut buf = crop(base, x0, y0, w, h);
+    let buf = crop(base, x0, y0, w, h);
+    // Strong blurs run on a box-averaged copy `f` times smaller, then scale back up: the
+    // same look for a fraction of the work (a 1080p area at radius 24 is 16× cheaper).
+    let f = (box_r / 3).max(1);
+    let (sw, sh) = (w.div_ceil(f), h.div_ceil(f));
+    let mut small = if f > 1 { shrink(&buf, w, h, f) } else { buf };
+    let r = (box_r / f).max(1) as usize;
     for _ in 0..3 {
-        box_blur_h(&mut buf, w as usize, h as usize, box_r as usize);
-        box_blur_v(&mut buf, w as usize, h as usize, box_r as usize);
+        box_blur_h(&mut small, sw as usize, sh as usize, r);
+        box_blur_v(&mut small, sw as usize, sh as usize, r);
     }
-    let (ox, oy) = ((a.x - x0) as usize, (a.y - y0) as usize);
     let mut out = Vec::with_capacity(a.width as usize * a.height as usize * 4);
-    for row in 0..a.height as usize {
-        let start = ((oy + row) * w as usize + ox) * 4;
-        out.extend_from_slice(&buf[start..start + a.width as usize * 4]);
+    if f == 1 {
+        let (ox, oy) = ((a.x - x0) as usize, (a.y - y0) as usize);
+        for row in 0..a.height as usize {
+            let start = ((oy + row) * w as usize + ox) * 4;
+            out.extend_from_slice(&small[start..start + a.width as usize * 4]);
+        }
+    } else {
+        // Bilinear: output pixel centres mapped onto the small image's pixel centres.
+        let ff = f as f32;
+        let sample =
+            |sx: usize, sy: usize, c: usize| f32::from(small[(sy * sw as usize + sx) * 4 + c]);
+        for y in a.y..a.y + a.height {
+            let fy = ((y - y0) as f32 + 0.5) / ff - 0.5;
+            let (ty, wy) = (fy.floor().max(0.0), fy - fy.floor());
+            let y0s = (ty as usize).min(sh as usize - 1);
+            let y1s = (y0s + 1).min(sh as usize - 1);
+            let wy = if fy < 0.0 { 0.0 } else { wy };
+            for x in a.x..a.x + a.width {
+                let fx = ((x - x0) as f32 + 0.5) / ff - 0.5;
+                let (tx, wx) = (fx.floor().max(0.0), fx - fx.floor());
+                let x0s = (tx as usize).min(sw as usize - 1);
+                let x1s = (x0s + 1).min(sw as usize - 1);
+                let wx = if fx < 0.0 { 0.0 } else { wx };
+                let mut px = [0u8; 4];
+                for (c, v) in px.iter_mut().enumerate() {
+                    let top = sample(x0s, y0s, c) * (1.0 - wx) + sample(x1s, y0s, c) * wx;
+                    let bot = sample(x0s, y1s, c) * (1.0 - wx) + sample(x1s, y1s, c) * wx;
+                    *v = (top * (1.0 - wy) + bot * wy).round().clamp(0.0, 255.0) as u8;
+                }
+                // Keep premultiplied colour within alpha after rounding.
+                let alpha = px[3];
+                for v in &mut px[..3] {
+                    *v = (*v).min(alpha);
+                }
+                out.extend_from_slice(&px);
+            }
+        }
     }
     Pixmap::from_vec(out, IntSize::from_wh(a.width, a.height)?)
+}
+
+/// `buf` (`w`×`h` RGBA) shrunk by `f`, each pixel the average of its `f`×`f` block (fewer at
+/// the right and bottom edges).
+fn shrink(buf: &[u8], w: u32, h: u32, f: u32) -> Vec<u8> {
+    let (sw, sh) = (w.div_ceil(f), h.div_ceil(f));
+    let mut out = vec![0u8; sw as usize * sh as usize * 4];
+    for sy in 0..sh {
+        for sx in 0..sw {
+            let mut sum = [0u32; 4];
+            let mut n = 0u32;
+            for y in sy * f..((sy + 1) * f).min(h) {
+                let row = y as usize * w as usize;
+                for x in sx * f..((sx + 1) * f).min(w) {
+                    let i = (row + x as usize) * 4;
+                    for (c, v) in sum.iter_mut().enumerate() {
+                        *v += u32::from(buf[i + c]);
+                    }
+                    n += 1;
+                }
+            }
+            let o = (sy as usize * sw as usize + sx as usize) * 4;
+            for c in 0..4 {
+                out[o + c] = ((sum[c] + n / 2) / n.max(1)) as u8;
+            }
+        }
+    }
+    out
 }
 
 fn crop(base: &Pixmap, x: u32, y: u32, w: u32, h: u32) -> Vec<u8> {

@@ -218,3 +218,20 @@ fn the_preview_is_clear_over_the_image_and_drawn_around_it() {
     );
     assert_eq!(pm.pixel(1, 1).unwrap().blue(), 255, "border");
 }
+
+#[test]
+fn highlights_darken_light_pixels_and_lighten_dark_ones() {
+    for (bg, brighter) in [(240u8, false), (20u8, true)] {
+        let img = RgbaImage::from_pixel(20, 10, image::Rgba([bg, bg, bg, 255]));
+        let mut doc = Document::new(Size::new(20, 10));
+        let mut o = Object::new(ObjectKind::Highlight {
+            rect: Rect::new(0.0, 0.0, 20.0, 10.0),
+        });
+        o.style = sc_core::StyleSlot::Highlight.default_style();
+        doc.objects.push(o);
+        let out = flatten(&doc, &img, &FontBook::bundled()).unwrap();
+        let b = out.get_pixel(5, 5).0[2];
+        assert_eq!(b > bg, brighter, "{bg} -> {b}");
+        assert_ne!(out.get_pixel(5, 5).0[1], bg, "visible on {bg}");
+    }
+}

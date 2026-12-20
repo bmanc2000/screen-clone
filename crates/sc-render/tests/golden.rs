@@ -5,7 +5,10 @@
 use std::path::PathBuf;
 
 use image::RgbaImage;
-use sc_core::{Color, Document, LineCap, Object, ObjectKind, Point, Rect, ShapeKind, Size, Style};
+use sc_core::{
+    Border, Color, Document, Effects, LineCap, Object, ObjectKind, Padding, Point, Rect, Shadow,
+    ShapeKind, Size, StepSequence, Style, StyleSlot, TornEdge,
+};
 use sc_render::{FontBook, flatten};
 
 /// Largest per-channel difference still counted as equal (anti-aliasing noise).
@@ -36,6 +39,11 @@ fn check(name: &str, doc: &Document) {
         &FontBook::bundled(),
     )
     .expect("renders");
+    compare(name, &img);
+}
+
+/// Compares `img` with `tests/golden/<name>.png`, or records it under `SC_UPDATE_GOLDEN`.
+fn compare(name: &str, img: &RgbaImage) {
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/golden");
     let path = dir.join(format!("{name}.png"));
     if std::env::var_os("SC_UPDATE_GOLDEN").is_some() {
@@ -237,4 +245,251 @@ fn crop_highlight_and_placeholders() {
         ),
     ];
     check("crop_highlight_placeholders", &doc);
+}
+
+/// A screenshot-like background in a light or dark theme: flat panels with rows of
+/// "text" so blur, highlight and magnify have detail to work on.
+fn themed_base(w: u32, h: u32, dark: bool) -> RgbaImage {
+    RgbaImage::from_fn(w, h, |x, y| {
+        let panel = x < w / 3;
+        let (bg, ink) = match (dark, panel) {
+            (false, false) => ([246, 247, 249], [20, 23, 31]),
+            (false, true) => ([238, 240, 244], [91, 100, 116]),
+            (true, false) => ([15, 17, 21], [231, 233, 238]),
+            (true, true) => ([31, 35, 44], [154, 163, 178]),
+        };
+        let text_row = (y % 14) >= 4 && (y % 14) < 10;
+        let glyph = (x * 7 + y * 13) % 11 < 4 && (x / 9) % 5 != 4;
+        let c = if text_row && glyph { ink } else { bg };
+        image::Rgba([c[0], c[1], c[2], 255])
+    })
+}
+
+fn check_themed(name: &str, doc: &Document) {
+    for (theme, dark) in [("light", false), ("dark", true)] {
+        let img = themed_base(doc.canvas.width, doc.canvas.height, dark);
+        compare(
+            &format!("tool_{name}_{theme}"),
+            &flatten(doc, &img, &FontBook::bundled()).expect("renders"),
+        );
+    }
+}
+
+/// One object per tool with that tool's default style, as the editor draws it.
+fn styled(slot: StyleSlot, kind: ObjectKind) -> Object {
+    obj(kind, slot.default_style())
+}
+
+#[test]
+#[allow(clippy::too_many_lines)] // one scene per tool, listed in full
+fn every_tool_with_its_default_style_in_both_themes() {
+    let rect = |x, y, w, h| Rect::new(x, y, w, h);
+    let p = Point::new;
+    let scenes: Vec<(&str, Vec<Object>)> = vec![
+        (
+            "arrow",
+            vec![
+                styled(
+                    StyleSlot::Arrow,
+                    ObjectKind::Arrow {
+                        start: p(20.0, 90.0),
+                        end: p(150.0, 25.0),
+                        control: None,
+                    },
+                ),
+                styled(
+                    StyleSlot::Arrow,
+                    ObjectKind::Arrow {
+                        start: p(20.0, 40.0),
+                        end: p(160.0, 95.0),
+                        control: Some(p(60.0, 110.0)),
+                    },
+                ),
+            ],
+        ),
+        (
+            "shape",
+            vec![
+                styled(
+                    StyleSlot::Shape,
+                    ObjectKind::Shape {
+                        rect: rect(15.0, 15.0, 70.0, 50.0),
+                        shape: ShapeKind::Rectangle,
+                    },
+                ),
+                styled(
+                    StyleSlot::Shape,
+                    ObjectKind::Shape {
+                        rect: rect(95.0, 40.0, 70.0, 55.0),
+                        shape: ShapeKind::Ellipse,
+                    },
+                ),
+            ],
+        ),
+        (
+            "text",
+            vec![styled(
+                StyleSlot::Text,
+                ObjectKind::Text {
+                    rect: rect(15.0, 30.0, 150.0, 40.0),
+                    text: "Label".into(),
+                },
+            )],
+        ),
+        (
+            "callout",
+            vec![styled(
+                StyleSlot::Callout,
+                ObjectKind::Callout {
+                    rect: rect(60.0, 10.0, 110.0, 46.0),
+                    text: "Click here".into(),
+                    tail: p(25.0, 95.0),
+                },
+            )],
+        ),
+        (
+            "step",
+            vec![
+                styled(
+                    StyleSlot::Step,
+                    ObjectKind::Step {
+                        center: p(35.0, 35.0),
+                        value: 1,
+                        sequence: StepSequence::Numbers,
+                    },
+                ),
+                styled(
+                    StyleSlot::Step,
+                    ObjectKind::Step {
+                        center: p(90.0, 55.0),
+                        value: 12,
+                        sequence: StepSequence::Numbers,
+                    },
+                ),
+                styled(
+                    StyleSlot::Step,
+                    ObjectKind::Step {
+                        center: p(145.0, 75.0),
+                        value: 2,
+                        sequence: StepSequence::UpperLetters,
+                    },
+                ),
+            ],
+        ),
+        (
+            "highlight",
+            vec![styled(
+                StyleSlot::Highlight,
+                ObjectKind::Highlight {
+                    rect: rect(10.0, 30.0, 160.0, 14.0),
+                },
+            )],
+        ),
+        (
+            "blur",
+            vec![
+                styled(
+                    StyleSlot::Blur,
+                    ObjectKind::Blur {
+                        rect: rect(10.0, 10.0, 75.0, 90.0),
+                        radius: 12.0,
+                        pixelate: false,
+                    },
+                ),
+                styled(
+                    StyleSlot::Blur,
+                    ObjectKind::Blur {
+                        rect: rect(95.0, 10.0, 75.0, 90.0),
+                        radius: 12.0,
+                        pixelate: true,
+                    },
+                ),
+            ],
+        ),
+        (
+            "spotlight",
+            vec![styled(
+                StyleSlot::Spotlight,
+                ObjectKind::Spotlight {
+                    rect: rect(50.0, 25.0, 80.0, 50.0),
+                    dim: 0.6,
+                },
+            )],
+        ),
+        (
+            "magnify",
+            vec![
+                styled(
+                    StyleSlot::Magnify,
+                    ObjectKind::Magnify {
+                        source: rect(10.0, 30.0, 25.0, 25.0),
+                        rect: rect(45.0, 15.0, 60.0, 60.0),
+                        circle: true,
+                    },
+                ),
+                styled(
+                    StyleSlot::Magnify,
+                    ObjectKind::Magnify {
+                        source: rect(70.0, 85.0, 20.0, 15.0),
+                        rect: rect(115.0, 30.0, 56.0, 42.0),
+                        circle: false,
+                    },
+                ),
+            ],
+        ),
+        (
+            "pen",
+            vec![styled(
+                StyleSlot::Pen,
+                ObjectKind::Pen {
+                    points: vec![
+                        p(15.0, 80.0),
+                        p(40.0, 30.0),
+                        p(70.0, 75.0),
+                        p(100.0, 25.0),
+                        p(130.0, 80.0),
+                        p(165.0, 30.0),
+                    ],
+                },
+            )],
+        ),
+    ];
+    assert_eq!(scenes.len(), StyleSlot::ALL.len(), "one scene per tool");
+    for (name, objects) in scenes {
+        let mut doc = Document::new(Size::new(180, 110));
+        doc.objects = objects;
+        check_themed(name, &doc);
+    }
+}
+
+#[test]
+fn effects_in_both_themes() {
+    let mut doc = Document::new(Size::new(240, 140));
+    doc.scale = Some(0.75);
+    doc.objects.push(styled(
+        StyleSlot::Arrow,
+        ObjectKind::Arrow {
+            start: Point::new(30.0, 110.0),
+            end: Point::new(200.0, 30.0),
+            control: None,
+        },
+    ));
+    doc.effects = Effects {
+        padding: Some(Padding {
+            size: 6,
+            color: Color::WHITE,
+        }),
+        border: Some(Border {
+            width: 3,
+            color: Color::rgb(0x11, 0x11, 0x11),
+        }),
+        torn_edge: Some(TornEdge {
+            right: true,
+            bottom: true,
+            depth: 8,
+            ..TornEdge::default()
+        }),
+        shadow: Some(Shadow::default()),
+    };
+    check_themed("effects", &doc);
 }

@@ -61,6 +61,11 @@ must_use_candidate = "allow"
 [profile.dev.package."*"]
 opt-level = 1
 
+# The renderer's pixel loops (blur, pixelate, effects) are 10-30× slower unoptimised; it is a
+# small crate, so build it optimised in debug too and keep the editor responsive in `task run`.
+[profile.dev.package.sc-render]
+opt-level = 2
+
 [profile.release]
 lto = "thin"
 codegen-units = 1
