@@ -638,6 +638,23 @@ fn flattened_png_must_fit_the_canvas() {
 }
 
 #[test]
+fn decoding_never_allocates_more_than_2_gib() {
+    // A header that matches a (crafted) canvas just over the 2 GiB cap is refused by the limit
+    // before the pixel buffer is allocated, not by the truncated data after.
+    let png = with_header_size(&encode_png(&base(4, 4)).unwrap(), 32_768, 16_385);
+    match decode_png(BASE, &png, Fit::Exact((32_768, 16_385))) {
+        Err(FormatError::Image {
+            source: image::ImageError::Limits(_),
+            ..
+        }) => {}
+        other => panic!("expected the allocation limit, got {other:?}"),
+    }
+    // Within the cap the limit leaves room for the image itself.
+    let png = encode_png(&base(40, 30)).unwrap();
+    assert!(decode_png(BASE, &png, Fit::Exact((40, 30))).is_ok());
+}
+
+#[test]
 fn only_8_bit_rgba_pngs_are_decoded() {
     let rgb = image::DynamicImage::ImageRgba8(base(40, 30)).into_rgb8();
     let rgba16 = image::DynamicImage::ImageRgba8(base(40, 30)).into_rgba16();

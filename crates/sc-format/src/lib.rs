@@ -535,6 +535,9 @@ fn decode_png(name: &str, bytes: &[u8], fit: Fit) -> Result<RgbaImage> {
     }
     let rgba = u64::from(w) * u64::from(h) * 4;
     limits.max_alloc = Some(rgba.saturating_add(DECODE_SLACK).min(MAX_DECODE_ALLOC));
+    // The output buffer is reserved against the limit here (as `ImageReader::decode` does);
+    // the decoder gets what is left for its own buffers.
+    limits.reserve(decoder.total_bytes()).map_err(err)?;
     decoder.set_limits(limits).map_err(err)?;
     // Already 8-bit RGBA: `into_rgba8` moves the buffer, it does not convert.
     Ok(image::DynamicImage::from_decoder(decoder)
