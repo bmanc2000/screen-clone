@@ -87,6 +87,8 @@ pub struct EditorState {
     /// The document as last saved or exported; edits are what differs from it.
     saved: Document,
     measure: Measure,
+    /// A short message about an edit that was refused, for the editor to show once.
+    notice: Option<String>,
 }
 
 impl std::fmt::Debug for EditorState {
@@ -116,7 +118,13 @@ impl EditorState {
             text_edit: None,
             crop_draft: None,
             revision: 0,
+            notice: None,
         }
+    }
+
+    /// The message for the last refused edit, if any; cleared by reading it.
+    pub fn take_notice(&mut self) -> Option<String> {
+        self.notice.take()
     }
 
     pub fn doc(&self) -> &Document {
@@ -208,6 +216,12 @@ impl EditorState {
             }
             Err(e) => {
                 tracing::warn!(error = %e, "edit rejected");
+                if e == sc_core::command::CommandError::TooManyObjects {
+                    self.notice = Some(format!(
+                        "Can't add more: a capture holds at most {} annotations",
+                        sc_core::MAX_OBJECTS
+                    ));
+                }
                 false
             }
         }

@@ -407,6 +407,41 @@ mod tests {
     }
 
     #[test]
+    fn inserts_past_the_cap_are_refused_and_the_document_still_saves() {
+        use crate::command::{Command, CommandError};
+        let mut d = Document::new(Size::new(100, 50));
+        let obj = |_: usize| {
+            Object::new(ObjectKind::Highlight {
+                rect: Rect::new(0.0, 0.0, 5.0, 5.0),
+            })
+        };
+        d.objects = (0..MAX_OBJECTS - 1).map(obj).collect();
+        let insert = |o| Command::Insert {
+            index: usize::MAX,
+            object: o,
+        };
+        insert(obj(0))
+            .apply(&mut d)
+            .expect("the 5,000th is accepted");
+        assert_eq!(d.objects.len(), MAX_OBJECTS);
+        assert_eq!(
+            insert(obj(1)).apply(&mut d),
+            Err(CommandError::TooManyObjects)
+        );
+        let batch = Command::Batch(vec![insert(obj(2))]);
+        assert_eq!(batch.apply(&mut d), Err(CommandError::TooManyObjects));
+        assert_eq!(d.objects.len(), MAX_OBJECTS);
+        assert_eq!(d.validate(), Ok(()));
+        assert!(d.to_json().is_ok());
+        // Removing one makes room again; a batch that overflows part-way rolls back.
+        let id = d.objects[0].id;
+        Command::Remove { id }.apply(&mut d).unwrap();
+        let two = Command::Batch(vec![insert(obj(3)), insert(obj(4))]);
+        assert_eq!(two.apply(&mut d), Err(CommandError::TooManyObjects));
+        assert_eq!(d.objects.len(), MAX_OBJECTS - 1);
+    }
+
+    #[test]
     fn object_count_is_capped() {
         let mut d = Document::new(Size::new(100, 50));
         let o = Object::new(ObjectKind::Highlight {

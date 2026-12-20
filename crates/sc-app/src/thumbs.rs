@@ -40,7 +40,8 @@ impl std::fmt::Debug for Thumbnails {
 pub fn load(path: &Path) -> Option<ColorImage> {
     let bytes = match sc_format::read_thumbnail(path) {
         Ok(Some(b)) => b,
-        // Missing, or stored by an older renderer: render the document again.
+        // Missing, or stored by an older renderer that drew this document differently: render
+        // the document again.
         Ok(None) => return render(path),
         Err(e) => {
             tracing::debug!(path = %path.display(), error = %e, "no thumbnail");

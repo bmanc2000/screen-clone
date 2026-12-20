@@ -616,3 +616,33 @@ fn magnifier_options_keep_the_source_unless_the_zoom_changes() {
     };
     assert!((zoom_of(s3, rect) - 4.0).abs() < 1e-4);
 }
+
+#[test]
+fn a_refused_insert_leaves_a_notice_and_the_document_valid() {
+    let mut e = editor();
+    let o = |_: usize| {
+        Object::new(sc_core::ObjectKind::Highlight {
+            rect: Rect::new(0.0, 0.0, 5.0, 5.0),
+        })
+    };
+    for i in 0..sc_core::MAX_OBJECTS {
+        assert!(e.exec(
+            Command::Insert {
+                index: usize::MAX,
+                object: o(i)
+            },
+            false
+        ));
+    }
+    assert_eq!(e.take_notice(), None);
+    assert!(!e.exec(
+        Command::Insert {
+            index: usize::MAX,
+            object: o(0)
+        },
+        false
+    ));
+    assert!(e.take_notice().unwrap().contains("5000"));
+    assert_eq!(e.take_notice(), None);
+    assert_eq!(e.doc().validate(), Ok(()));
+}

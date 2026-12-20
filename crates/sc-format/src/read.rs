@@ -7,7 +7,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use image::RgbaImage;
-use sc_core::{Document, DocumentId, Metadata};
+use sc_core::{Document, DocumentId, Metadata, ObjectKind};
 use serde::Deserialize;
 use sha2::{Digest as _, Sha256};
 use zip::write::SimpleFileOptions;
@@ -119,6 +119,28 @@ impl<R: Read + Seek> Archive<R> {
         doc.metadata = self.metadata()?;
         doc.validate().map_err(sc_core::DocumentError::from)?;
         Ok((doc, version))
+    }
+
+    /// True when the stored renders can be used: written by a current renderer, or the
+    /// document has nothing the older renderer drew differently (no blur or pixelate,
+    /// magnify or spotlight, no unknown objects, no effects, no output scale), so its output
+    /// is identical.
+    pub(super) fn renders_trusted(&mut self) -> Result<bool> {
+        if self.manifest()?.renders_are_current() {
+            return Ok(true);
+        }
+        let doc = self.document()?.0;
+        Ok(doc.unknown_objects.is_empty()
+            && doc.effects.is_none()
+            && doc.scale.is_none()
+            && !doc.objects.iter().any(|o| {
+                matches!(
+                    o.kind,
+                    ObjectKind::Blur { .. }
+                        | ObjectKind::Magnify { .. }
+                        | ObjectKind::Spotlight { .. }
+                )
+            }))
     }
 
     pub(super) fn summary(&mut self) -> Result<Summary> {
@@ -366,13 +388,14 @@ pub fn read_summary(path: &Path) -> Result<Summary> {
 }
 
 /// The bytes of `thumbnail.webp`, or `None` if the file has none or it was written by an older
-/// renderer than this build's (see [`Manifest::renders_are_current`]); callers render again.
+/// renderer than this build's and its document uses something that renderer drew differently (see
+/// [`Manifest::renders_are_current`]); callers render again.
 ///
 /// # Errors
 /// When the archive is unreadable, too new, or the entry is over its size limit.
 pub fn read_thumbnail(path: &Path) -> Result<Option<Vec<u8>>> {
     let mut a = open(path)?;
-    if !a.manifest()?.renders_are_current() {
+    if !a.renders_trusted()? {
         return Ok(None);
     }
     a.read(THUMBNAIL, MAX_THUMBNAIL_BYTES)
@@ -390,7 +413,7 @@ pub fn read_thumbnail(path: &Path) -> Result<Option<Vec<u8>>> {
 /// or invalid.
 pub fn read_flattened(path: &Path) -> Result<Option<RgbaImage>> {
     let mut a = open(path)?;
-    if !a.manifest()?.renders_are_current() {
+    if !a.renders_trusted()? {
         return Ok(None);
     }
     let doc = a.document()?.0;

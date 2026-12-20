@@ -653,15 +653,18 @@ fn drop_renderer_stamp(path: &Path) {
 }
 
 #[test]
-fn a_flattened_png_without_the_renderer_stamp_is_not_trusted() {
+fn a_flattened_png_without_the_renderer_stamp_is_not_trusted_when_a_blur_is_present() {
     let dir = tempfile::tempdir().unwrap();
     let w = worker(dir.path());
-    let path = w
-        .run(Job::Capture(capture_job()))
-        .opened
-        .unwrap()
-        .path
-        .unwrap();
+    let mut job = capture_job();
+    job.doc
+        .objects
+        .push(sc_core::Object::new(sc_core::ObjectKind::Blur {
+            rect: sc_core::Rect::new(1.0, 1.0, 3.0, 2.0),
+            radius: 10.0,
+            pixelate: false,
+        }));
+    let path = w.run(Job::Capture(job)).opened.unwrap().path.unwrap();
     // A stamped file's stored render is used as it is.
     let fake = RgbaImage::from_pixel(6, 4, image::Rgba([1, 2, 3, 255]));
     let png = sc_render::encode(&fake, ExportFormat::Png).unwrap();
@@ -670,13 +673,35 @@ fn a_flattened_png_without_the_renderer_stamp_is_not_trusted() {
         w.read_flattened(&path).unwrap().get_pixel(0, 0).0,
         [1, 2, 3, 255]
     );
-    // Without the stamp it is rendered again from the document.
+    // Without the stamp, a document with a blur is rendered again.
     drop_renderer_stamp(&path);
     assert_eq!(sc_format::read_flattened(&path).unwrap(), None);
     assert_eq!(sc_format::read_thumbnail(&path).unwrap(), None);
     assert_eq!(
         w.read_flattened(&path).unwrap().get_pixel(0, 0).0,
         [9, 8, 7, 255]
+    );
+}
+
+#[test]
+fn an_unstamped_file_with_nothing_the_old_renderer_got_wrong_keeps_its_renders() {
+    let dir = tempfile::tempdir().unwrap();
+    let w = worker(dir.path());
+    let mut job = capture_job();
+    job.doc
+        .objects
+        .push(sc_core::Object::new(sc_core::ObjectKind::Highlight {
+            rect: sc_core::Rect::new(1.0, 1.0, 3.0, 2.0),
+        }));
+    let path = w.run(Job::Capture(job)).opened.unwrap().path.unwrap();
+    let fake = RgbaImage::from_pixel(6, 4, image::Rgba([1, 2, 3, 255]));
+    let png = sc_render::encode(&fake, ExportFormat::Png).unwrap();
+    replace_flattened(&path, Some(&png));
+    drop_renderer_stamp(&path);
+    assert!(sc_format::read_thumbnail(&path).unwrap().is_some());
+    assert_eq!(
+        w.read_flattened(&path).unwrap().get_pixel(0, 0).0,
+        [1, 2, 3, 255]
     );
 }
 

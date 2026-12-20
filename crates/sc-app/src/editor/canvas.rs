@@ -256,6 +256,9 @@ impl Editor {
 
         self.text_overlay(ui, &m);
 
+        if let Some(msg) = self.open.as_mut().and_then(|o| o.state.take_notice()) {
+            self.set_status(msg);
+        }
         if let Some((msg, at)) = &self.status {
             if at.elapsed() < STATUS_TTL {
                 let galley =

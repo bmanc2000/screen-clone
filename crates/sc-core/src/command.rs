@@ -59,6 +59,11 @@ pub enum CommandError {
     BadCrop,
     #[error("an effect or the image size is out of range")]
     BadEffects,
+    #[error(
+        "the document is full: at most {} objects are supported",
+        crate::MAX_OBJECTS
+    )]
+    TooManyObjects,
 }
 
 fn index_of(doc: &Document, id: ObjectId) -> Result<usize, CommandError> {
@@ -117,6 +122,9 @@ impl Command {
                 }
                 if !object.is_valid() {
                     return Err(CommandError::BadGeometry(object.id));
+                }
+                if doc.objects.len() + doc.unknown_objects.len() >= crate::MAX_OBJECTS {
+                    return Err(CommandError::TooManyObjects);
                 }
                 let i = (*index).min(doc.objects.len());
                 doc.objects.insert(i, object.clone());
