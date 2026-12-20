@@ -70,7 +70,15 @@ pub struct Export {
     /// Which opened document this is: unique per [`Editor::open`], unlike `name`, which two
     /// captures in the same second share.
     pub generation: u64,
+    /// The version of the annotations in `path` this document was opened from or last saved
+    /// as (see [`sc_format::document_version`]); a save only replaces that version.
+    pub version: Option<String>,
+    /// Unique per export, increasing: tells two saves of the same document apart.
+    pub seq: u64,
 }
+
+/// Source of [`Export::seq`].
+static EXPORT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 struct OpenImage {
     state: EditorState,
@@ -78,6 +86,8 @@ struct OpenImage {
     base_png: Arc<[u8]>,
     assets: BTreeMap<String, Arc<[u8]>>,
     path: Option<PathBuf>,
+    /// See [`Export::version`].
+    version: Option<String>,
     /// The image premultiplied, for rendering canvas tiles. `None` only for an empty image.
     pixels: Option<sc_render::Pixmap>,
     name: String,
@@ -179,17 +189,18 @@ impl Editor {
     ) -> Result<(), sc_format::FormatError> {
         let doc = Document::new(sc_core::Size::new(image.width(), image.height()));
         let contents = sc_format::Contents::new(doc, image)?;
-        self.open_contents(ctx, contents, None, name);
+        self.open_contents(ctx, contents, None, None, name);
         Ok(())
     }
 
     /// Opens a document for editing, replacing whatever was open. `path` is its `.scln` file,
-    /// which Save writes back to.
+    /// which Save writes back to, and `version` the version of the annotations read from it.
     pub fn open_contents(
         &mut self,
         ctx: &egui::Context,
         contents: sc_format::Contents,
         path: Option<PathBuf>,
+        version: Option<String>,
         name: String,
     ) {
         self.generation += 1;
@@ -214,6 +225,7 @@ impl Editor {
             base_png,
             assets,
             path,
+            version,
             pixels,
             name,
             generation: self.generation,
@@ -255,12 +267,13 @@ impl Editor {
         self.open.as_ref().is_some_and(|o| o.state.is_edited())
     }
 
-    /// Marks `doc` as saved to `path` if it belongs to the document still open
-    /// (`generation`).
-    pub fn mark_saved(&mut self, generation: u64, doc: Document, path: PathBuf) {
+    /// Marks `doc` as saved to `path`, as annotations `version`, if it belongs to the
+    /// document still open (`generation`).
+    pub fn mark_saved(&mut self, generation: u64, doc: Document, path: PathBuf, version: String) {
         if let Some(o) = self.open.as_mut().filter(|o| o.generation == generation) {
             o.state.mark_saved(doc);
             o.path = Some(path);
+            o.version = Some(version);
         }
     }
 
@@ -302,6 +315,8 @@ impl Editor {
             path: open.path.clone(),
             name: open.name.clone(),
             generation: open.generation,
+            version: open.version.clone(),
+            seq: EXPORT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         })
     }
 

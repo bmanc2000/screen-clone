@@ -105,8 +105,13 @@ pub struct Opened {
     pub contents: Contents,
     /// Its file, or `None` if it could not be saved.
     pub path: Option<PathBuf>,
+    /// The version of the annotations in `path`; see [`sc_format::document_version`].
+    pub version: Option<String>,
     /// The name to show and to save under: the file stem.
     pub name: String,
+    /// A fresh capture whose `.scln` could not be written: it exists only in memory until a
+    /// save succeeds, so the app keeps it for retry.
+    pub save_failed: bool,
 }
 
 /// A document written by [`Job::Save`].
@@ -117,6 +122,10 @@ pub struct Saved {
     /// The document as sent, so the editor can tell later edits from saved ones.
     pub doc: Document,
     pub path: PathBuf,
+    /// The version of the annotations now in `path`.
+    pub version: String,
+    /// See [`Export::seq`].
+    pub seq: u64,
 }
 
 /// What a finished job reports back.
@@ -125,7 +134,7 @@ pub struct Done {
     /// One line for the status toast.
     pub message: String,
     pub saved: Option<Saved>,
-    /// For a failed save: the generation of the document that was not written.
+    /// For a failed save: the [`Export::seq`] of the export that was not written.
     pub failed_save: Option<u64>,
     pub opened: Option<Opened>,
     /// A capture moved to or from the trash: `(from, to)`.
@@ -141,9 +150,10 @@ impl Done {
     }
 }
 
-/// Saves of documents that are no longer open (replaced by another capture). Each is kept in
-/// memory until it is written, so a failed write never silently loses the edits; failed ones
-/// can be retried.
+/// Saves the app must not lose: documents that are no longer open (replaced by another
+/// capture), and fresh captures whose file could not be written. Each is kept in memory until
+/// it is written; failed ones can be retried. A newer save of the same document (generation)
+/// supersedes an older failed one.
 #[derive(Debug, Default)]
 pub struct PendingSaves {
     waiting: Vec<Export>,
@@ -151,26 +161,49 @@ pub struct PendingSaves {
 }
 
 impl PendingSaves {
-    /// Remembers `export` until a [`Done`] reports on it.
+    /// Remembers `export`, which has been sent, until a [`Done`] reports on it.
     pub fn track(&mut self, export: Export) {
+        self.supersede(&export);
         self.waiting.push(export);
     }
 
-    /// Updates from a finished job. Returns true when a tracked save just failed.
+    /// Remembers `export`, which has not been written, for [`PendingSaves::retry`].
+    pub fn track_failed(&mut self, export: Export) {
+        self.supersede(&export);
+        self.failed.push(export);
+    }
+
+    /// Drops failed saves of the same document older than `newer`.
+    fn supersede(&mut self, newer: &Export) {
+        self.failed
+            .retain(|e| e.generation != newer.generation || e.seq > newer.seq);
+    }
+
+    /// Updates from a finished job. Returns true when a tracked save just failed (and nothing
+    /// newer of the same document is pending).
     pub fn finished(&mut self, done: &Done) -> bool {
         if let Some(s) = &done.saved {
-            self.waiting.retain(|e| e.generation != s.generation);
-            self.failed.retain(|e| e.generation != s.generation);
+            self.waiting.retain(|e| e.seq != s.seq);
+            self.failed
+                .retain(|e| e.generation != s.generation || e.seq > s.seq);
         }
-        let Some(g) = done.failed_save else {
+        let Some(seq) = done.failed_save else {
             return false;
         };
-        let (failed, rest): (Vec<_>, Vec<_>) =
-            self.waiting.drain(..).partition(|e| e.generation == g);
-        self.waiting = rest;
-        let any = !failed.is_empty();
-        self.failed.extend(failed);
-        any
+        let Some(i) = self.waiting.iter().position(|e| e.seq == seq) else {
+            return false;
+        };
+        let export = self.waiting.remove(i);
+        let newer = self
+            .waiting
+            .iter()
+            .chain(&self.failed)
+            .any(|e| e.generation == export.generation && e.seq > export.seq);
+        if newer {
+            return false;
+        }
+        self.track_failed(export);
+        true
     }
 
     pub fn failed_count(&self) -> usize {
@@ -216,9 +249,13 @@ pub struct Worker {
     /// Files this worker moved (to or from the trash): old path → new path, so a save queued
     /// before the move still finds its file.
     pub moves: Arc<Mutex<HashMap<PathBuf, PathBuf>>>,
-    /// Files this worker created for documents that had none, by editor generation, so a
-    /// second save of the same document reuses the file instead of making `_2`.
+    /// Files this worker created for a document (by editor generation): for one that had no
+    /// file, whose file had gone, or whose file had changed under it. Later saves of the same
+    /// document go there instead of making another new file.
     pub created: Arc<Mutex<HashMap<u64, PathBuf>>>,
+    /// The annotations version this worker last wrote for each document (by generation), so a
+    /// save queued before the previous one reported back is not mistaken for a stale one.
+    pub written: Arc<Mutex<HashMap<u64, String>>>,
 }
 
 impl Worker {
@@ -235,6 +272,7 @@ impl Worker {
             library,
             moves: Arc::default(),
             created: Arc::default(),
+            written: Arc::default(),
         }
     }
 }
@@ -317,33 +355,34 @@ impl Worker {
         match job {
             Job::Capture(job) => self.capture(job),
             Job::Shutdown => Done::default(),
-            Job::Save(export) => {
-                let generation = export.generation;
-                match self.save_document(&export) {
-                    Ok((path, note)) => {
-                        tracing::info!(path = %path.display(), "document saved");
-                        Done {
-                            message: note.unwrap_or_else(|| format!("Saved {}", path.display())),
-                            saved: Some(Saved {
-                                generation,
-                                doc: export.doc,
-                                path,
-                            }),
-                            ..Done::default()
-                        }
+            Job::Save(export) => match self.save_document(&export) {
+                Ok((path, version, note)) => {
+                    tracing::info!(path = %path.display(), "document saved");
+                    Done {
+                        message: note.unwrap_or_else(|| format!("Saved {}", path.display())),
+                        saved: Some(Saved {
+                            generation: export.generation,
+                            doc: export.doc,
+                            path,
+                            version,
+                            seq: export.seq,
+                        }),
+                        ..Done::default()
                     }
-                    Err(e) => Done {
-                        failed_save: Some(generation),
-                        ..Done::message(failed("saving", &e))
-                    },
                 }
-            }
-            Job::Load(path) => match sc_format::read(&path) {
-                Ok(contents) => Done {
+                Err(e) => Done {
+                    failed_save: Some(export.seq),
+                    ..Done::message(failed("saving", &e))
+                },
+            },
+            Job::Load(path) => match sc_format::read_versioned(&path) {
+                Ok((contents, version)) => Done {
                     opened: Some(Opened {
                         contents,
                         name: stem_of(&path),
                         path: Some(path),
+                        version: Some(version),
+                        save_failed: false,
                     }),
                     ..Done::default()
                 },
@@ -451,12 +490,17 @@ impl Worker {
                 None
             }
         };
+        let version = path
+            .as_ref()
+            .and_then(|_| sc_format::document_version(&contents.document).ok());
         Done {
             message: format!("{w}×{h} capture: {}", notes.join(", ")),
             opened: Some(Opened {
                 contents,
                 name: path.as_deref().map_or(stem, stem_of),
+                save_failed: path.is_none(),
                 path,
+                version,
             }),
             ..Done::default()
         }
@@ -478,16 +522,16 @@ impl Worker {
         p
     }
 
-    /// Reads the library-owned metadata (tags, favourite) of the existing file, retrying
-    /// briefly in case another program holds it.
-    fn library_metadata(path: &Path) -> Result<sc_core::Metadata> {
+    /// Reads the library-owned metadata (tags, favourite) and the annotations version of the
+    /// existing file, retrying briefly in case another program holds it.
+    fn current_file(path: &Path) -> Result<sc_format::Summary> {
         let mut last = None;
         for attempt in 0..3 {
             if attempt > 0 {
                 std::thread::sleep(Duration::from_millis(100));
             }
             match sc_format::read_summary(path) {
-                Ok(s) => return Ok(s.document.metadata),
+                Ok(s) => return Ok(s),
                 Err(e) => last = Some(e),
             }
         }
@@ -495,11 +539,27 @@ impl Worker {
             .context(format!("reading {} before saving over it", path.display())))
     }
 
+    /// Where saves of `export` go: the file this worker created for the document, or its own
+    /// file, either followed through moves this worker made.
+    fn target(&self, export: &Export) -> Option<PathBuf> {
+        let created = self
+            .created
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&export.generation)
+            .cloned();
+        created
+            .or_else(|| export.path.clone())
+            .map(|p| self.resolve(&p))
+    }
+
     /// Writes the edited document into its file, keeping the tags and favourite the library
-    /// set on the file meanwhile. If the file was moved by this worker the save follows it; if
-    /// it has gone missing otherwise, the document is saved as a new capture instead of
-    /// silently recreating the old file. Returns the path and, for that case, a message.
-    fn save_document(&self, export: &Export) -> Result<(PathBuf, Option<String>)> {
+    /// set on the file meanwhile. If the file was moved by this worker the save follows it.
+    /// The document is saved as a new capture instead when its file has gone missing (rather
+    /// than silently recreating it), or when the annotations in the file are no longer the
+    /// ones this document was opened from or last saved as (a stale save must not replace
+    /// newer edits). Returns the path, the version written and, for those cases, a message.
+    fn save_document(&self, export: &Export) -> Result<(PathBuf, String, Option<String>)> {
         let flat = flatten(export, &self.fonts)?;
         let mut contents = Contents {
             document: export.doc.clone(),
@@ -507,48 +567,66 @@ impl Worker {
             base_png: Arc::clone(&export.base_png),
             assets: export.assets.clone(),
         };
-        let target = match &export.path {
-            Some(p) => Some(self.resolve(p)),
-            None => self
-                .created
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .get(&export.generation)
-                .cloned(),
-        };
+        let version = sc_format::document_version(&contents.document)?;
+        let target = self.target(export);
         let mut note = None;
-        let path = match target {
+        let replace = match &target {
             Some(path) if path.exists() => {
                 // An unreadable file is not overwritten with the editor's possibly stale
                 // tags: the save fails and is kept for retry.
-                let meta = Self::library_metadata(&path)?;
-                let m = &mut contents.document.metadata;
-                m.tags = meta.tags;
-                m.favorite = meta.favorite;
-                sc_format::save(&path, &contents, &flat)
-                    .with_context(|| format!("saving {}", path.display()))?;
-                path
-            }
-            missing => {
-                let new = sc_format::save_new(self.dir()?, &export.name, &contents, &flat)
-                    .context("saving to the library")?;
-                if let Some(old) = missing {
-                    tracing::warn!(old = %old.display(), new = %new.display(), "the document's file was gone; saved as a new capture");
-                    note = Some(format!(
-                        "{} was moved or deleted; saved as {}",
-                        old.display(),
-                        new.display()
-                    ));
+                let current = Self::current_file(path)?;
+                let ours = export.version.as_deref() == Some(current.version.as_str())
+                    || self
+                        .written
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .get(&export.generation)
+                        == Some(&current.version);
+                if ours {
+                    let m = &mut contents.document.metadata;
+                    m.tags = current.document.metadata.tags;
+                    m.favorite = current.document.metadata.favorite;
+                } else {
+                    // Keep the tags the editor had: the new file is a separate capture.
+                    tracing::warn!(path = %path.display(), "the file's annotations changed since these edits began; saving them as a new capture");
                 }
-                self.created
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .insert(export.generation, new.clone());
-                new
+                ours
             }
+            _ => false,
         };
+        let path = if replace {
+            let path = target.expect("checked above");
+            sc_format::save(&path, &contents, &flat)
+                .with_context(|| format!("saving {}", path.display()))?;
+            path
+        } else {
+            let new = sc_format::save_new(self.dir()?, &export.name, &contents, &flat)
+                .context("saving to the library")?;
+            if let Some(old) = &target {
+                let why = if old.exists() {
+                    "was changed elsewhere"
+                } else {
+                    tracing::warn!(old = %old.display(), new = %new.display(), "the document's file was gone; saved as a new capture");
+                    "was moved or deleted"
+                };
+                note = Some(format!(
+                    "{} {why}; saved these edits as {}",
+                    old.display(),
+                    new.display()
+                ));
+            }
+            self.created
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(export.generation, new.clone());
+            new
+        };
+        self.written
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(export.generation, version.clone());
         self.reindex(&path);
-        Ok((path, note))
+        Ok((path, version, note))
     }
 
     fn quick_export(&self, img: &RgbaImage, export: &Export) -> Result<PathBuf> {
@@ -576,8 +654,13 @@ impl Worker {
         };
         if let Ok(Some((from, to))) = &result {
             let mut moves = self.moves.lock().unwrap_or_else(PoisonError::into_inner);
-            // A file moved back to where an earlier move started no longer needs either.
-            moves.retain(|_, v| !sc_library::same_path(v, from));
+            // Earlier moves that ended at `from` now end at `to`; one that ends where it started
+            // (a file moved back) is no longer needed.
+            for v in moves.values_mut() {
+                if sc_library::same_path(v, from) {
+                    v.clone_from(to);
+                }
+            }
             moves.insert(from.clone(), to.clone());
             moves.retain(|k, v| !sc_library::same_path(k, v));
         }
@@ -669,6 +752,7 @@ mod tests {
         Worker::new(FontBook::bundled(), false, Some(root), Some(Arc::new(lib)))
     }
 
+    /// An export of `contents`; its `seq` is `generation` (tests set another when needed).
     fn export_of(contents: &Contents, path: Option<PathBuf>, generation: u64) -> Export {
         Export {
             doc: contents.document.clone(),
@@ -678,7 +762,33 @@ mod tests {
             path,
             name: "cap".into(),
             generation,
+            version: None,
+            seq: generation,
         }
+    }
+
+    /// An export of a document as the editor would make it after opening `opened`.
+    fn export_opened(opened: &Opened, generation: u64) -> Export {
+        Export {
+            version: opened.version.clone(),
+            ..export_of(&opened.contents, opened.path.clone(), generation)
+        }
+    }
+
+    fn highlight(x: f32) -> Object {
+        Object::new(ObjectKind::Highlight {
+            rect: Rect::new(x, 0.0, 2.0, 2.0),
+        })
+    }
+
+    fn scln_files(dir: &Path) -> Vec<PathBuf> {
+        let mut v: Vec<PathBuf> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.extension().is_some_and(|x| x == "scln"))
+            .collect();
+        v.sort();
+        v
     }
 
     fn capture_job() -> CaptureJob {
@@ -737,11 +847,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let w = worker(dir.path());
         let opened = w.run(Job::Capture(capture_job())).opened.unwrap();
-        let path = opened.path.unwrap();
+        let path = opened.path.clone().unwrap();
         let lib = w.library.as_ref().unwrap();
         // The library tags the file while the editor has it open.
         lib.add_tag(&path, "bug").unwrap();
-        let mut export = export_of(&opened.contents, Some(path.clone()), 3);
+        // A tag change rewrites the file but not its annotations: the save replaces it.
+        let mut export = export_opened(&opened, 3);
         export.doc.objects.push(Object::new(ObjectKind::Highlight {
             rect: Rect::new(0.0, 0.0, 2.0, 2.0),
         }));
@@ -803,16 +914,157 @@ mod tests {
         assert_eq!(again[0].path.as_deref(), Some(Path::new("Trash/a.scln")));
         assert_eq!(p.failed_count(), 0);
         for g in [1, 2] {
-            p.finished(&Done {
-                saved: Some(Saved {
-                    generation: g,
-                    doc: c.document.clone(),
-                    path: PathBuf::new(),
-                }),
-                ..Done::default()
-            });
+            p.finished(&saved(&c, g, g));
         }
         assert!(p.is_empty());
+    }
+
+    fn saved(c: &Contents, generation: u64, seq: u64) -> Done {
+        Done {
+            saved: Some(Saved {
+                generation,
+                doc: c.document.clone(),
+                path: PathBuf::new(),
+                version: String::new(),
+                seq,
+            }),
+            ..Done::default()
+        }
+    }
+
+    #[test]
+    fn newer_saves_of_a_document_supersede_older_failed_ones() {
+        let c = Contents::new(Document::new(Size::new(1, 1)), RgbaImage::new(1, 1)).unwrap();
+        let mut p = PendingSaves::default();
+        let old = export_of(&c, None, 4);
+        p.track_failed(old.clone());
+        let newer = Export {
+            seq: 9,
+            ..old.clone()
+        };
+        p.track(newer);
+        assert_eq!(
+            p.failed_count(),
+            0,
+            "the newer save replaces the failed one"
+        );
+        // An older save failing after a newer one was queued is not kept either.
+        let mut p = PendingSaves::default();
+        p.track(old.clone());
+        p.track(Export { seq: 9, ..old });
+        let failed = Done {
+            failed_save: Some(4),
+            ..Done::default()
+        };
+        assert!(!p.finished(&failed));
+        assert_eq!(p.failed_count(), 0);
+        p.finished(&saved(&c, 4, 9));
+        assert!(p.is_empty());
+    }
+
+    #[test]
+    fn a_stale_save_never_replaces_newer_edits_in_its_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let w = worker(dir.path());
+        let opened = w.run(Job::Capture(capture_job())).opened.unwrap();
+        let path = opened.path.clone().unwrap();
+        // Edits made before the file was opened again elsewhere (a save that failed, retried
+        // later), and the newer edits saved from the reopened document. Both saves happen
+        // within one file-time tick, so only the content can tell them apart.
+        let mut stale = export_opened(&opened, 2);
+        stale.doc.objects.push(highlight(0.0));
+        let mut newer = export_opened(&opened, 3);
+        newer.doc.objects = vec![highlight(1.0), highlight(2.0)];
+        let saved_newer = w.run(Job::Save(newer.clone())).saved.unwrap();
+        assert_eq!(saved_newer.path, path);
+        let done = w.run(Job::Save(stale.clone()));
+        assert!(
+            done.message.contains("changed elsewhere"),
+            "{}",
+            done.message
+        );
+        let saved_stale = done.saved.unwrap();
+        assert_ne!(saved_stale.path, path, "saved as a new capture");
+        assert_eq!(
+            sc_format::read(&path).unwrap().document.objects,
+            newer.doc.objects
+        );
+        assert_eq!(
+            sc_format::read(&saved_stale.path).unwrap().document.objects,
+            stale.doc.objects
+        );
+        // Later saves of the stale document go to its new file, not another one.
+        let again = w.run(Job::Save(Export { seq: 20, ..stale })).saved.unwrap();
+        assert_eq!(again.path, saved_stale.path);
+        assert_eq!(scln_files(w.dir.as_ref().unwrap()).len(), 2);
+    }
+
+    #[test]
+    fn quick_saves_of_one_document_replace_its_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let w = worker(dir.path());
+        let opened = w.run(Job::Capture(capture_job())).opened.unwrap();
+        let path = opened.path.clone().unwrap();
+        // Two saves sent before the first reports back: both carry the version the document
+        // was opened with, but the second is not a stale one.
+        let mut first = export_opened(&opened, 2);
+        first.doc.objects.push(highlight(0.0));
+        let mut second = Export {
+            seq: 3,
+            ..first.clone()
+        };
+        second.doc.objects.push(highlight(1.0));
+        assert_eq!(w.run(Job::Save(first)).saved.unwrap().path, path);
+        let done = w.run(Job::Save(second.clone()));
+        assert_eq!(done.saved.unwrap().path, path, "{}", done.message);
+        assert_eq!(
+            scln_files(w.dir.as_ref().unwrap()),
+            std::slice::from_ref(&path)
+        );
+        assert_eq!(
+            sc_format::read(&path).unwrap().document.objects,
+            second.doc.objects
+        );
+    }
+
+    #[test]
+    fn several_saves_after_the_file_was_deleted_make_one_new_capture() {
+        let dir = tempfile::tempdir().unwrap();
+        let w = worker(dir.path());
+        let root = w.dir.clone().unwrap();
+        let opened = w.run(Job::Capture(capture_job())).opened.unwrap();
+        let path = opened.path.clone().unwrap();
+        let (tx, rx) = channel();
+        let mut saver = spawn_saver(w.clone(), move |d| {
+            let _ = tx.send(d);
+        });
+        std::fs::remove_file(&path).unwrap();
+        for seq in 1..=3 {
+            let mut e = export_opened(&opened, 2);
+            e.seq = seq;
+            e.doc.objects.push(highlight(0.0));
+            assert!(saver.send(Job::Save(e)));
+        }
+        assert!(saver.finish(Duration::from_secs(60)));
+        let paths: Vec<PathBuf> = rx.try_iter().map(|d| d.saved.unwrap().path).collect();
+        assert_eq!(paths.len(), 3);
+        assert!(paths.iter().all(|p| *p == paths[0]));
+        assert_eq!(
+            scln_files(&root),
+            std::slice::from_ref(&paths[0]),
+            "exactly one new file"
+        );
+        // The new file moved to the trash: later saves follow it there.
+        w.run(Job::Library(LibraryOp::Trash(paths[0].clone())));
+        let mut e = export_opened(&opened, 2);
+        e.seq = 4;
+        let trashed = w.run(Job::Save(e)).saved.unwrap().path;
+        assert!(
+            trashed.starts_with(root.join("Trash")),
+            "{}",
+            trashed.display()
+        );
+        assert_eq!(scln_files(&root), Vec::<PathBuf>::new());
     }
 
     #[test]
@@ -906,8 +1158,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let w = worker(dir.path());
         let opened = w.run(Job::Capture(capture_job())).opened.unwrap();
-        let path = opened.path.unwrap();
-        let mut export = export_of(&opened.contents, Some(path.clone()), 2);
+        let path = opened.path.clone().unwrap();
+        let mut export = export_opened(&opened, 2);
         w.run(Job::Library(LibraryOp::Trash(path.clone())));
         export.doc.objects.push(Object::new(ObjectKind::Highlight {
             rect: Rect::new(0.0, 0.0, 2.0, 2.0),
@@ -925,14 +1177,7 @@ mod tests {
         );
         // Restored again: the next save goes back to the library folder.
         w.run(Job::Library(LibraryOp::Restore(saved.path.clone())));
-        let again = w
-            .run(Job::Save(export_of(
-                &opened.contents,
-                Some(path.clone()),
-                2,
-            )))
-            .saved
-            .unwrap();
+        let again = w.run(Job::Save(export_opened(&opened, 2))).saved.unwrap();
         assert_eq!(again.path, path);
     }
 
@@ -941,9 +1186,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let w = worker(dir.path());
         let opened = w.run(Job::Capture(capture_job())).opened.unwrap();
-        let path = opened.path.unwrap();
+        let path = opened.path.clone().unwrap();
         std::fs::remove_file(&path).unwrap();
-        let mut export = export_of(&opened.contents, Some(path.clone()), 2);
+        let mut export = export_opened(&opened, 2);
         export.name = "renamed".into();
         let done = w.run(Job::Save(export));
         assert!(
@@ -961,13 +1206,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let w = worker(dir.path());
         let opened = w.run(Job::Capture(capture_job())).opened.unwrap();
-        let path = opened.path.unwrap();
+        let path = opened.path.clone().unwrap();
         std::fs::write(&path, b"corrupt").unwrap();
-        let done = w.run(Job::Save(export_of(
-            &opened.contents,
-            Some(path.clone()),
-            2,
-        )));
+        let done = w.run(Job::Save(export_opened(&opened, 2)));
         assert_eq!(done.failed_save, Some(2));
         assert_eq!(std::fs::read(&path).unwrap(), b"corrupt");
     }

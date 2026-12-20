@@ -66,8 +66,13 @@ fn main() -> Result<()> {
         Box::new(move |cc| {
             let mut app = App::new(&cc.egui_ctx)?;
             if let Some(opened) = open {
-                app.editor
-                    .open_contents(&cc.egui_ctx, opened.contents, opened.path, opened.name);
+                app.editor.open_contents(
+                    &cc.egui_ctx,
+                    opened.contents,
+                    opened.path,
+                    opened.version,
+                    opened.name,
+                );
             }
             // `screen-clone --capture` opens the overlay straight away, like pressing the hotkey.
             if args.capture {
@@ -79,19 +84,24 @@ fn main() -> Result<()> {
     .map_err(|e| anyhow::anyhow!("{e}"))
 }
 
-/// Reads a `.scln` document or an image for `--open`.
+/// Reads a `.scln` document or an image for `--open`. A relative `path` is made absolute
+/// first, so it matches the library's paths (the filmstrip, the trash, saves).
 fn open_file(path: &Path) -> Result<output::Opened> {
+    let path = &std::path::absolute(path)
+        .with_context(|| format!("finding the full path of {}", path.display()))?;
     let name = output::stem_of(path);
     let is_scln = path
         .extension()
         .is_some_and(|e| e.eq_ignore_ascii_case(sc_format::EXTENSION));
     if is_scln {
-        let contents =
-            sc_format::read(path).with_context(|| format!("opening {}", path.display()))?;
+        let (contents, version) = sc_format::read_versioned(path)
+            .with_context(|| format!("opening {}", path.display()))?;
         return Ok(output::Opened {
             contents,
-            path: Some(path.to_path_buf()),
+            path: Some(path.clone()),
+            version: Some(version),
             name,
+            save_failed: false,
         });
     }
     let image = image::open(path)
@@ -102,7 +112,9 @@ fn open_file(path: &Path) -> Result<output::Opened> {
     Ok(output::Opened {
         contents,
         path: None,
+        version: None,
         name,
+        save_failed: false,
     })
 }
 
@@ -409,15 +421,17 @@ impl App {
 
     /// Opens a document in the editor. Unsaved edits to the one it replaces are saved into
     /// that document's file first; the save stays in memory until it is written, and a failure
-    /// is offered for retry.
+    /// is offered for retry. A capture that could not be written is kept for retry too.
     fn open_in_editor(&mut self, ctx: &egui::Context, opened: output::Opened) {
-        if let Some(e) = self.editor.take_unsaved() {
-            tracing::info!(name = %e.name, "saving edits before switching documents");
-            self.pending.track(e.clone());
-            self.send(output::Job::Save(e));
+        if let Some(save) = switch_document(&mut self.editor, &mut self.pending, ctx, opened) {
+            self.send(output::Job::Save(save));
         }
-        self.editor
-            .open_contents(ctx, opened.contents, opened.path, opened.name);
+        if self.pending.failed_count() > 0 {
+            self.editor.set_alert(Some(format!(
+                "{} capture(s) or earlier edits could not be saved.",
+                self.pending.failed_count()
+            )));
+        }
         show_window(ctx);
     }
 
@@ -698,14 +712,15 @@ impl eframe::App for App {
                 tracing::error!("an automatic save of earlier edits failed; kept for retry");
                 let failed = self.pending.failed_count();
                 self.editor.set_alert(Some(format!(
-                    "Edits to {failed} earlier capture(s) could not be saved. {}",
+                    "{failed} capture(s) or earlier edits could not be saved. {}",
                     done.message
                 )));
             } else if self.pending.failed_count() == 0 {
                 self.editor.set_alert(None);
             }
             if let Some(s) = done.saved {
-                self.editor.mark_saved(s.generation, s.doc, s.path);
+                self.editor
+                    .mark_saved(s.generation, s.doc, s.path, s.version);
             }
             if let Some((from, to)) = &done.moved {
                 self.editor.retarget(from, to);
@@ -814,6 +829,35 @@ impl eframe::App for App {
             ctx.request_repaint();
         }
     }
+}
+
+/// Replaces the editor's document with `opened`. Returns the save to send for the one it
+/// replaces (tracked in `pending` until written). A fresh capture whose file could not be
+/// written goes into `pending` as a failed save, so Retry and quitting write it.
+fn switch_document(
+    editor: &mut Editor,
+    pending: &mut output::PendingSaves,
+    ctx: &egui::Context,
+    opened: output::Opened,
+) -> Option<editor::Export> {
+    let save = editor.take_unsaved();
+    if let Some(e) = &save {
+        tracing::info!(name = %e.name, "saving edits before switching documents");
+        pending.track(e.clone());
+    }
+    let save_failed = opened.save_failed;
+    editor.open_contents(
+        ctx,
+        opened.contents,
+        opened.path,
+        opened.version,
+        opened.name,
+    );
+    if save_failed && let Some(e) = editor.export() {
+        tracing::error!(name = %e.name, "the capture was not saved; kept for retry");
+        pending.track_failed(e);
+    }
+    save
 }
 
 /// The longest quitting waits for queued captures and saves to be written.
@@ -937,5 +981,82 @@ mod tests {
         assert_eq!(a.open, Some(PathBuf::from("x.png")));
         assert!(parse(&["--open"]).is_err());
         assert!(parse(&["--bogus"]).is_err());
+    }
+
+    #[test]
+    fn open_paths_are_made_absolute() {
+        let rel = Path::new("no-such-capture.scln");
+        let err = format!("{:#}", open_file(rel).unwrap_err());
+        let abs = std::env::current_dir().unwrap().join(rel);
+        assert!(err.contains(&abs.display().to_string()), "{err}");
+    }
+
+    /// A worker on temp folders (never the real library). `dir` may be a file, so every save
+    /// into the library fails.
+    fn worker(root: &Path, db: &Path) -> output::Worker {
+        let lib = sc_library::Library::open(&db.join("lib"), &db.join("library.db")).unwrap();
+        output::Worker::new(
+            FontBook::bundled(),
+            false,
+            Some(root.to_path_buf()),
+            Some(Arc::new(lib)),
+        )
+    }
+
+    fn capture() -> output::Job {
+        let image = image::RgbaImage::from_pixel(5, 4, image::Rgba([1, 2, 3, 255]));
+        output::Job::Capture(output::CaptureJob {
+            doc: sc_core::Document::new(sc_core::Size::new(5, 4)),
+            image,
+            stem: "cap".into(),
+        })
+    }
+
+    #[test]
+    fn a_capture_that_failed_to_save_is_retried_not_lost() {
+        let tmp = tempfile::tempdir().unwrap();
+        let blocked = tmp.path().join("not-a-folder");
+        std::fs::write(&blocked, b"").unwrap();
+        let ctx = egui::Context::default();
+        let mut editor = Editor::new(FontBook::bundled());
+        let mut pending = output::PendingSaves::default();
+        let failing = worker(&blocked, &tmp.path().join("db1"));
+        let done = failing.run(capture());
+        let opened = done.opened.unwrap();
+        assert!(
+            opened.save_failed && opened.path.is_none(),
+            "{}",
+            done.message
+        );
+        assert!(switch_document(&mut editor, &mut pending, &ctx, opened).is_none());
+        assert_eq!(pending.failed_count(), 1, "kept for retry");
+        // Another capture opens; the unsaved one has no edits but is still not dropped.
+        let ok_root = tmp.path().join("lib");
+        std::fs::create_dir_all(&ok_root).unwrap();
+        let working = worker(&ok_root, &tmp.path().join("db2"));
+        let other = working.run(capture()).opened.unwrap();
+        assert!(!other.save_failed);
+        assert!(switch_document(&mut editor, &mut pending, &ctx, other).is_none());
+        assert_eq!(pending.failed_count(), 1);
+        // Retry (or quitting, which retries every failed save) writes it.
+        let again = pending.retry();
+        assert_eq!(again.len(), 1);
+        for e in again {
+            let done = working.run(output::Job::Save(e));
+            assert!(!pending.finished(&done));
+            assert!(done.saved.unwrap().path.exists());
+        }
+        assert_eq!(pending.failed_count(), 0);
+        let files = std::fs::read_dir(&ok_root)
+            .unwrap()
+            .filter(|e| {
+                e.as_ref()
+                    .unwrap()
+                    .path()
+                    .extension()
+                    .is_some_and(|x| x == "scln")
+            })
+            .count();
+        assert_eq!(files, 2, "both captures are on disk");
     }
 }

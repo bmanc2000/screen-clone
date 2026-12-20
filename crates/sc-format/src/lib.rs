@@ -427,9 +427,11 @@ impl<R: Read + Seek> Archive<R> {
         Ok(m)
     }
 
-    /// `document.json` with `metadata.json` merged in, validated.
-    fn document(&mut self) -> Result<Document> {
+    /// `document.json` with `metadata.json` merged in, validated, and its version (see
+    /// [`document_version`]).
+    fn document(&mut self) -> Result<(Document, String)> {
         let bytes = self.require(DOCUMENT, MAX_JSON_BYTES)?;
+        let version = sha256_hex(&bytes);
         let text = std::str::from_utf8(&bytes).map_err(|e| FormatError::Json {
             name: DOCUMENT,
             source: serde_json::Error::io(io::Error::new(io::ErrorKind::InvalidData, e)),
@@ -437,7 +439,7 @@ impl<R: Read + Seek> Archive<R> {
         let mut doc = Document::from_json(text)?;
         doc.metadata = self.metadata()?;
         doc.validate().map_err(sc_core::DocumentError::from)?;
-        Ok(doc)
+        Ok((doc, version))
     }
 
     fn metadata(&mut self) -> Result<Metadata> {
@@ -475,12 +477,12 @@ fn decode_png(name: &str, bytes: &[u8]) -> Result<RgbaImage> {
 /// When the archive is corrupt, a required part is missing, the version is newer than this
 /// build supports, an entry is over its size limit, or the parts disagree.
 pub fn read_from<R: Read + Seek>(reader: R) -> Result<Contents> {
-    read_archive(Archive::new(reader)?)
+    Ok(read_archive(Archive::new(reader)?)?.0)
 }
 
-fn read_archive<R: Read + Seek>(mut a: Archive<R>) -> Result<Contents> {
+fn read_archive<R: Read + Seek>(mut a: Archive<R>) -> Result<(Contents, String)> {
     a.manifest()?;
-    let document = a.document()?;
+    let (document, version) = a.document()?;
     let base_png = a.require(BASE, MAX_IMAGE_BYTES)?;
     let base = decode_png(BASE, &base_png)?;
     let expected = (document.canvas.width, document.canvas.height);
@@ -502,12 +504,15 @@ fn read_archive<R: Read + Seek>(mut a: Archive<R>) -> Result<Contents> {
         }
         assets.insert(hash.to_owned(), bytes.into());
     }
-    Ok(Contents {
-        document,
-        base: Arc::new(base),
-        base_png: base_png.into(),
-        assets,
-    })
+    Ok((
+        Contents {
+            document,
+            base: Arc::new(base),
+            base_png: base_png.into(),
+            assets,
+        },
+        version,
+    ))
 }
 
 /// Reads the `.scln` file at `path`; see [`read_from`].
@@ -515,8 +520,27 @@ fn read_archive<R: Read + Seek>(mut a: Archive<R>) -> Result<Contents> {
 /// # Errors
 /// See [`read_from`].
 pub fn read(path: &Path) -> Result<Contents> {
-    let file = File::open(path).map_err(io_err(path))?;
-    read_from(BufReader::new(file))
+    Ok(read_versioned(path)?.0)
+}
+
+/// [`read`], with the version of the document read (see [`document_version`]), taken from
+/// the same bytes.
+///
+/// # Errors
+/// See [`read_from`].
+pub fn read_versioned(path: &Path) -> Result<(Contents, String)> {
+    read_archive(open(path)?)
+}
+
+/// The version of a document's annotations: the SHA-256 of its `document.json`, as stored. It
+/// changes whenever the annotations do, but not when the library rewrites `metadata.json`
+/// (tags, favourite) or the file is moved, so a save can tell whether the annotations it
+/// would replace are the ones it started from.
+///
+/// # Errors
+/// When the document is invalid; see [`Document::to_json`].
+pub fn document_version(document: &Document) -> Result<String> {
+    Ok(sha256_hex(document.to_json()?.as_bytes()))
 }
 
 /// What the library indexes: everything but the pixels.
@@ -525,6 +549,8 @@ pub struct Summary {
     pub manifest: Manifest,
     /// The document with its metadata; no bitmaps are decoded.
     pub document: Document,
+    /// See [`document_version`].
+    pub version: String,
 }
 
 /// Reads the manifest, document and metadata of `path`, without decoding any image.
@@ -534,8 +560,12 @@ pub struct Summary {
 pub fn read_summary(path: &Path) -> Result<Summary> {
     let mut a = open(path)?;
     let manifest = a.manifest()?;
-    let document = a.document()?;
-    Ok(Summary { manifest, document })
+    let (document, version) = a.document()?;
+    Ok(Summary {
+        manifest,
+        document,
+        version,
+    })
 }
 
 /// The bytes of `thumbnail.webp`, or `None` if the file has none.
@@ -568,7 +598,7 @@ pub fn update_metadata(path: &Path, change: impl FnOnce(&mut Metadata)) -> Resul
     let mut a = open(path)?;
     a.manifest()?;
     // Validate the whole document so a broken file is never rewritten as if it were fine.
-    let mut meta = a.document()?.metadata;
+    let mut meta = a.document()?.0.metadata;
     change(&mut meta);
     let meta_json = json(METADATA, &meta)?;
     let mut zip = ZipWriter::new(Cursor::new(Vec::new()));

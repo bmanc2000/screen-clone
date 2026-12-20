@@ -280,11 +280,17 @@ fn saved_results_only_apply_to_their_own_document() {
     assert_ne!(first.generation, ed.export().unwrap().generation);
     // The first document's export finishing late must not clear the second's edits.
     let current = ed.export().unwrap().doc;
-    ed.mark_saved(first.generation, current, "first.scln".into());
+    ed.mark_saved(first.generation, current, "first.scln".into(), "v1".into());
     assert!(ed.is_edited());
     assert_eq!(ed.path(), None, "nor give it the first document's file");
     let second = ed.export().unwrap();
-    ed.mark_saved(second.generation, second.doc, "second.scln".into());
+    ed.mark_saved(
+        second.generation,
+        second.doc,
+        "second.scln".into(),
+        "v2".into(),
+    );
+    assert_eq!(ed.export().unwrap().version.as_deref(), Some("v2"));
     assert!(!ed.is_edited());
     assert_eq!(ed.path(), Some(std::path::Path::new("second.scln")));
     // Moving the file to the trash moves where later saves go.
@@ -321,7 +327,7 @@ fn reopening_a_saved_document_restores_editable_annotations() {
     };
     let path = sc_format::save_new(dir.path(), &export.name, &contents, &contents.base).unwrap();
     let back = sc_format::read(&path).unwrap();
-    ed.open_contents(&ctx, back, Some(path.clone()), "cap".into());
+    ed.open_contents(&ctx, back, Some(path.clone()), None, "cap".into());
     assert!(!ed.is_edited());
     assert_eq!(ed.path(), Some(path.as_path()));
     let st = ed.state_mut().unwrap();
