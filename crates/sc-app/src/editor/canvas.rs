@@ -108,11 +108,7 @@ impl Editor {
             offset: [0, 6],
             blur: 24,
             spread: 0,
-            color: Color32::from_black_alpha(if ui.ctx().theme() == egui::Theme::Dark {
-                140
-            } else {
-                50
-            }),
+            color: t.shadow,
         };
         painter.add(shadow.as_shape(img_rect, CornerRadius::same(2)));
         let canvas_size = open.state.doc().canvas;
@@ -122,7 +118,7 @@ impl Editor {
             pos2(shown.min.x / cw, shown.min.y / ch),
             pos2(shown.max.x / cw, shown.max.y / ch),
         );
-        painter.image(open.base.id(), img_rect, uv, Color32::WHITE);
+        painter.image(open.base.id(), img_rect, uv, Color32::WHITE); // colour-ok: image tint meaning "no tint"
         // Slider drags change the selection without a canvas gesture; treat it as active then.
         let active = open.state.active_object().or_else(|| {
             ui.input(|i| i.pointer.any_down())
@@ -148,7 +144,7 @@ impl Editor {
                 layer.texture.id(),
                 m.rect_to_screen(layer.area),
                 Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)),
-                Color32::WHITE,
+                Color32::WHITE, // colour-ok: image tint meaning "no tint"
             );
         }
 
@@ -191,7 +187,7 @@ impl Editor {
                 .state
                 .crop_draft()
                 .map_or(img_rect, |r| m.rect_to_screen(super::view::rect(r)));
-            let dim = Color32::from_black_alpha(140);
+            let dim = t.scrim;
             for r in [
                 Rect::from_min_max(img_rect.min, pos2(img_rect.max.x, keep.min.y)),
                 Rect::from_min_max(pos2(img_rect.min.x, keep.max.y), img_rect.max),
@@ -212,7 +208,7 @@ impl Editor {
                 painter.rect_stroke(
                     keep,
                     CornerRadius::ZERO,
-                    Stroke::new(1.5, Color32::WHITE),
+                    Stroke::new(1.5, t.on_scrim),
                     StrokeKind::Outside,
                 );
             }
@@ -240,7 +236,7 @@ impl Editor {
                 let c = m.to_screen(super::view::pos(at));
                 if matches!(h, Handle::Box { .. }) {
                     let r = Rect::from_center_size(c, Vec2::splat(8.0));
-                    painter.rect_filled(r, CornerRadius::same(1), Color32::WHITE);
+                    painter.rect_filled(r, CornerRadius::same(1), t.handle_fill);
                     painter.rect_stroke(
                         r,
                         CornerRadius::same(1),
@@ -248,7 +244,7 @@ impl Editor {
                         StrokeKind::Middle,
                     );
                 } else {
-                    painter.circle_filled(c, 5.0, Color32::WHITE);
+                    painter.circle_filled(c, 5.0, t.handle_fill);
                     painter.circle_stroke(c, 5.0, Stroke::new(1.5, t.accent));
                 }
             }

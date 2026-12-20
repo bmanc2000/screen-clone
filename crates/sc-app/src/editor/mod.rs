@@ -161,7 +161,7 @@ impl std::fmt::Debug for Editor {
 }
 
 fn c32(c: sc_core::Color) -> Color32 {
-    Color32::from_rgba_unmultiplied(c.r, c.g, c.b, c.a)
+    Color32::from_rgba_unmultiplied(c.r, c.g, c.b, c.a) // colour-ok: converts a document colour, which is content
 }
 
 fn same_rgb(a: sc_core::Color, b: sc_core::Color) -> bool {
@@ -368,11 +368,7 @@ impl Editor {
 
         egui::Panel::top("editor-top")
             .exact_size(TOP_BAR)
-            .frame(
-                egui::Frame::new()
-                    .fill(t.surface)
-                    .inner_margin(egui::Margin::symmetric(12, 10)),
-            )
+            .frame(theme::panel_frame(&t, egui::Margin::symmetric(12, 10)))
             .show(ui, |ui| self.top_bar(ui, &mut actions));
         if let Some(alert) = &self.alert {
             egui::Panel::top("editor-alert")
@@ -405,29 +401,17 @@ impl Editor {
 
         egui::Panel::bottom("editor-filmstrip")
             .exact_size(FILMSTRIP)
-            .frame(
-                egui::Frame::new()
-                    .fill(t.surface)
-                    .inner_margin(egui::Margin::symmetric(16, 12)),
-            )
+            .frame(theme::panel_frame(&t, egui::Margin::symmetric(16, 12)))
             .show(ui, |ui| self.filmstrip(ui, &mut actions));
         egui::Panel::left("editor-tools")
             .exact_size(TOOL_RAIL)
             .resizable(false)
-            .frame(
-                egui::Frame::new()
-                    .fill(t.surface)
-                    .inner_margin(egui::Margin::symmetric(8, 12)),
-            )
+            .frame(theme::panel_frame(&t, egui::Margin::symmetric(8, 12)))
             .show(ui, |ui| self.tool_rail(ui));
         egui::Panel::right("editor-properties")
             .exact_size(PROPERTIES)
             .resizable(false)
-            .frame(
-                egui::Frame::new()
-                    .fill(t.surface)
-                    .inner_margin(egui::Margin::same(16)),
-            )
+            .frame(theme::panel_frame(&t, egui::Margin::same(16)))
             .show(ui, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| self.properties(ui));
             });
@@ -813,7 +797,7 @@ fn film_tile(
             tex.id(),
             fit_rect(rect.shrink(3.0), aspect),
             Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)),
-            Color32::WHITE,
+            Color32::WHITE, // colour-ok: image tint meaning "no tint"
         );
     }
     if selected {

@@ -473,6 +473,13 @@ Notes:
 
 Notes:
 
+- 2026-12-20 (branch `fix-overlay-contrast`, design system): the capture bar painted a dark fill
+  under the app's light-theme buttons. Colours are now semantic tokens with `on_` pairs in
+  `sc-app/src/theme/`, the overlay uses `theme::scoped`, every hardcoded `Color32` in UI code is
+  a token or carries `// colour-ok:`, and tests enforce WCAG AA for each pair and ban raw
+  colours. Values changed to pass: light `danger` #D93C3C to #C93232; selected-row accent text
+  uses the new `accent_text`; solid-accent hover uses `accent_hover()`; the off-toggle track
+  uses `control_off` (the knob was invisible on `border` in the light theme). See ARCHITECTURE.md.
 - 2026-12-20 (branch `m4-tools`, draft PR #4): the full toolset, in checkpoints
   (`cc33e3b`, `8973856`, `be1b372`, `f955c3a` and the docs commit).
   - Tools (rail and shortcuts): callout C, step N, highlight H, blur B, spotlight S, magnify M,

@@ -16,7 +16,7 @@ use crate::theme::{self, Tokens};
 /// A muted section heading.
 fn heading(ui: &mut Ui, t: &Tokens, s: &str) {
     ui.add_space(10.0);
-    ui.label(egui::RichText::new(s).color(t.text_muted));
+    ui.label(theme::muted(t, s));
     ui.add_space(4.0);
 }
 
