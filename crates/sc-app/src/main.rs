@@ -4,15 +4,17 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod capture;
+mod cli;
 mod editor;
 mod hotkeys;
 mod library_window;
 mod output;
 mod overlay;
+mod shell;
 mod theme;
 mod thumbs;
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, channel};
@@ -25,13 +27,17 @@ use sc_capture::{CaptureBackend, PxRect, Snapshot};
 use sc_library::Library;
 use sc_render::FontBook;
 use tray_icon::menu::{Menu, MenuEvent, MenuItem};
-use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
+use tray_icon::{TrayIcon, TrayIconBuilder};
 
+use cli::{Args, backend, open_file};
 use editor::Editor;
 use hotkeys::Action;
 use library_window::{LibraryAction, LibraryWindow};
 use overlay::state::Tool;
 use overlay::{Outcome, Overlay};
+use shell::{
+    library_viewport, open_library, show_in_explorer, show_window, tray_icon_image, window_handle,
+};
 
 /// xcap logs an error for every elevated window whose process it cannot open, which is expected;
 /// its real failures reach us as `Result`s, so its own logging is off.
@@ -82,82 +88,6 @@ fn main() -> Result<()> {
         }),
     )
     .map_err(|e| anyhow::anyhow!("{e}"))
-}
-
-/// Reads a `.scln` document or an image for `--open`. A relative `path` is made absolute
-/// first, so it matches the library's paths (the filmstrip, the trash, saves).
-fn open_file(path: &Path) -> Result<output::Opened> {
-    let path = &std::path::absolute(path)
-        .with_context(|| format!("finding the full path of {}", path.display()))?;
-    let name = output::stem_of(path);
-    let is_scln = path
-        .extension()
-        .is_some_and(|e| e.eq_ignore_ascii_case(sc_format::EXTENSION));
-    if is_scln {
-        let (contents, version) = sc_format::read_versioned(path)
-            .with_context(|| format!("opening {}", path.display()))?;
-        return Ok(output::Opened {
-            contents,
-            path: Some(path.clone()),
-            version: Some(version),
-            name,
-            save_failed: false,
-        });
-    }
-    let image = image::open(path)
-        .with_context(|| format!("opening {}", path.display()))?
-        .to_rgba8();
-    let doc = sc_core::Document::new(sc_core::Size::new(image.width(), image.height()));
-    let contents = sc_format::Contents::new(doc, image).context("reading the image")?;
-    Ok(output::Opened {
-        contents,
-        path: None,
-        version: None,
-        name,
-        save_failed: false,
-    })
-}
-
-/// Command-line options.
-#[derive(Debug, Default, PartialEq)]
-struct Args {
-    /// `--capture`: start a capture straight away.
-    capture: bool,
-    /// `--open <image>`: open an image in the editor.
-    open: Option<PathBuf>,
-}
-
-impl Args {
-    fn parse(mut args: impl Iterator<Item = String>) -> Result<Self> {
-        let mut out = Self::default();
-        while let Some(a) = args.next() {
-            match a.as_str() {
-                "--capture" => out.capture = true,
-                "--open" => {
-                    out.open = Some(args.next().context("--open needs an image path")?.into());
-                }
-                other => anyhow::bail!(
-                    "unknown argument {other:?}; usage: screen-clone [--capture] [--open <image>]"
-                ),
-            }
-        }
-        Ok(out)
-    }
-}
-
-#[cfg(windows)]
-fn backend() -> Box<dyn CaptureBackend> {
-    Box::new(sc_capture::WindowsBackend::new())
-}
-
-/// Off Windows there is no real backend yet; a grey fake keeps the app runnable for UI work.
-#[cfg(not(windows))]
-fn backend() -> Box<dyn CaptureBackend> {
-    Box::new(sc_capture::FakeBackend::new().with_monitor(
-        PxRect::new(0, 0, 1280, 800),
-        1.0,
-        [96, 96, 96, 255],
-    ))
 }
 
 struct App {
@@ -920,249 +850,5 @@ const HIDE_BEFORE_CAPTURE: Duration = Duration::from_millis(250);
 /// How long Windows is given to apply the capture exclusion before the screen is frozen.
 const EXCLUDE_BEFORE_CAPTURE: Duration = Duration::from_millis(60);
 
-fn library_viewport() -> egui::ViewportId {
-    egui::ViewportId::from_hash_of("screen-clone-library")
-}
-
-/// Opens the library index, starts the watcher, and on a background thread removes stale
-/// leftovers of interrupted saves, catches up with the folder and purges old trash. Failures are logged; the app works without a library.
-fn open_library(ctx: &egui::Context) -> (Option<Arc<Library>>, Option<sc_library::Watcher>) {
-    let opened = output::library_dir().and_then(|dir| {
-        let db = output::library_db()?;
-        Library::open(&dir, &db)
-            .with_context(|| format!("opening the library index {}", db.display()))
-    });
-    let lib = match opened {
-        Ok(l) => Arc::new(l),
-        Err(e) => {
-            tracing::error!(error = format!("{e:#}"), "the library is unavailable");
-            return (None, None);
-        }
-    };
-    let wake = ctx.clone();
-    let watcher =
-        sc_library::watch::watch(Arc::clone(&lib), sc_library::watch::DEBOUNCE, move || {
-            wake.request_repaint();
-        })
-        .inspect_err(|e| tracing::error!(error = %e, "could not watch the library folder"))
-        .ok();
-    let bg = Arc::clone(&lib);
-    let wake = ctx.clone();
-    let spawned = std::thread::Builder::new()
-        .name("library-sync".into())
-        .spawn(move || {
-            bg.clean_leftovers();
-            if let Err(e) = bg.sync() {
-                tracing::error!(error = %e, "library sync failed");
-            }
-            if let Err(e) = bg.purge_trash(std::time::SystemTime::now()) {
-                tracing::error!(error = %e, "purging the trash failed");
-            }
-            wake.request_repaint();
-        });
-    if let Err(e) = spawned {
-        tracing::error!(error = %e, "could not start the library sync");
-    }
-    (Some(lib), watcher)
-}
-
-/// Opens Explorer with `path` selected.
-fn show_in_explorer(path: &Path) {
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt as _;
-        // `explorer /select,"<path>"`: the quotes must reach Explorer as written, so the
-        // argument is passed raw. Windows paths cannot contain a double quote.
-        let spawned = std::process::Command::new("explorer")
-            .raw_arg(format!("/select,\"{}\"", path.display()))
-            .spawn();
-        if let Err(e) = spawned {
-            tracing::error!(error = %e, "could not open Explorer");
-        }
-    }
-    #[cfg(not(windows))]
-    tracing::info!(path = %path.display(), "show in folder is only available on Windows");
-}
-
-/// The editor window's Win32 handle.
-fn window_handle(frame: &eframe::Frame) -> Option<isize> {
-    use raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
-    match frame.window_handle().map(|h| h.as_raw()) {
-        Ok(RawWindowHandle::Win32(h)) => Some(h.hwnd.get()),
-        _ => None,
-    }
-}
-
-/// Shows, restores and focuses the main (editor) window.
-fn show_window(ctx: &egui::Context) {
-    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-}
-
-/// A 32 px rounded violet square in the accent colour, until there is a real icon.
-fn tray_icon_image() -> Result<Icon> {
-    const N: u32 = 32;
-    let mut rgba = Vec::with_capacity((N * N * 4) as usize);
-    for y in 0..N {
-        for x in 0..N {
-            let corner = !(4..N - 4).contains(&x) && !(4..N - 4).contains(&y);
-            rgba.extend_from_slice(if corner {
-                &[0, 0, 0, 0]
-            } else {
-                &[0x8B, 0x6C, 0xFF, 0xFF]
-            });
-        }
-    }
-    Icon::from_rgba(rgba, N, N).context("building the tray icon image")
-}
-
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn parse(args: &[&str]) -> Result<Args> {
-        Args::parse(args.iter().map(|s| (*s).to_owned()))
-    }
-
-    #[test]
-    fn parses_arguments() {
-        assert_eq!(parse(&[]).unwrap(), Args::default());
-        let a = parse(&["--capture", "--open", "x.png"]).unwrap();
-        assert!(a.capture);
-        assert_eq!(a.open, Some(PathBuf::from("x.png")));
-        assert!(parse(&["--open"]).is_err());
-        assert!(parse(&["--bogus"]).is_err());
-    }
-
-    #[test]
-    fn open_paths_are_made_absolute() {
-        let rel = Path::new("no-such-capture.scln");
-        let err = format!("{:#}", open_file(rel).unwrap_err());
-        let abs = std::env::current_dir().unwrap().join(rel);
-        assert!(err.contains(&abs.display().to_string()), "{err}");
-    }
-
-    /// A worker on temp folders (never the real library). `dir` may be a file, so every save
-    /// into the library fails.
-    fn worker(root: &Path, db: &Path) -> output::Worker {
-        let lib = sc_library::Library::open(&db.join("lib"), &db.join("library.db")).unwrap();
-        output::Worker::new(
-            FontBook::bundled(),
-            false,
-            Some(root.to_path_buf()),
-            Some(Arc::new(lib)),
-        )
-    }
-
-    fn capture() -> output::Job {
-        let image = image::RgbaImage::from_pixel(5, 4, image::Rgba([1, 2, 3, 255]));
-        output::Job::Capture(output::CaptureJob {
-            id: 1,
-            doc: sc_core::Document::new(sc_core::Size::new(5, 4)),
-            image,
-            stem: "cap".into(),
-        })
-    }
-
-    #[test]
-    fn retrying_a_failed_capture_after_newer_edits_were_saved_keeps_the_edits() {
-        let tmp = tempfile::tempdir().unwrap();
-        let blocked = tmp.path().join("not-a-folder");
-        std::fs::write(&blocked, b"").unwrap();
-        let ctx = egui::Context::default();
-        let mut editor = Editor::new(FontBook::bundled());
-        let mut pending = output::PendingSaves::default();
-        // S1: the pristine capture, not written, kept for retry.
-        let opened = worker(&blocked, &tmp.path().join("db1"))
-            .run(capture())
-            .opened
-            .unwrap();
-        assert!(switch_document(&mut editor, &mut pending, &ctx, opened).is_none());
-        assert_eq!(pending.failed_count(), 1);
-        // The folder works again; S3, the edited capture, is saved and creates file B.
-        let ok_root = tmp.path().join("lib");
-        std::fs::create_dir_all(&ok_root).unwrap();
-        let working = worker(&ok_root, &tmp.path().join("db2"));
-        let mut s3 = editor.export().unwrap();
-        s3.doc
-            .objects
-            .push(sc_core::Object::new(sc_core::ObjectKind::Highlight {
-                rect: sc_core::Rect::new(0.0, 0.0, 2.0, 2.0),
-            }));
-        let done3 = working.run(output::Job::Save(s3.clone()));
-        let b = done3.saved.as_ref().unwrap().path.clone();
-        // Retry is pressed before S3's result reaches the app: S1 runs after S3.
-        let again = pending.retry();
-        assert_eq!(again.len(), 1);
-        let done1 = working.run(output::Job::Save(again.into_iter().next().unwrap()));
-        assert!(done1.saved.is_none(), "{}", done1.message);
-        assert_eq!(
-            sc_format::read(&b).unwrap().document.objects,
-            s3.doc.objects,
-            "B keeps S3's edits"
-        );
-        assert!(!pending.finished(&done3));
-        assert!(!pending.finished(&done1));
-        assert!(pending.is_empty(), "nothing left to retry");
-        let files = std::fs::read_dir(&ok_root)
-            .unwrap()
-            .filter(|e| {
-                e.as_ref()
-                    .unwrap()
-                    .path()
-                    .extension()
-                    .is_some_and(|x| x == "scln")
-            })
-            .count();
-        assert_eq!(files, 1);
-    }
-
-    #[test]
-    fn a_capture_that_failed_to_save_is_retried_not_lost() {
-        let tmp = tempfile::tempdir().unwrap();
-        let blocked = tmp.path().join("not-a-folder");
-        std::fs::write(&blocked, b"").unwrap();
-        let ctx = egui::Context::default();
-        let mut editor = Editor::new(FontBook::bundled());
-        let mut pending = output::PendingSaves::default();
-        let failing = worker(&blocked, &tmp.path().join("db1"));
-        let done = failing.run(capture());
-        let opened = done.opened.unwrap();
-        assert!(
-            opened.save_failed && opened.path.is_none(),
-            "{}",
-            done.message
-        );
-        assert!(switch_document(&mut editor, &mut pending, &ctx, opened).is_none());
-        assert_eq!(pending.failed_count(), 1, "kept for retry");
-        // Another capture opens; the unsaved one has no edits but is still not dropped.
-        let ok_root = tmp.path().join("lib");
-        std::fs::create_dir_all(&ok_root).unwrap();
-        let working = worker(&ok_root, &tmp.path().join("db2"));
-        let other = working.run(capture()).opened.unwrap();
-        assert!(!other.save_failed);
-        assert!(switch_document(&mut editor, &mut pending, &ctx, other).is_none());
-        assert_eq!(pending.failed_count(), 1);
-        // Retry (or quitting, which retries every failed save) writes it.
-        let again = pending.retry();
-        assert_eq!(again.len(), 1);
-        for e in again {
-            let done = working.run(output::Job::Save(e));
-            assert!(!pending.finished(&done));
-            assert!(done.saved.unwrap().path.exists());
-        }
-        assert_eq!(pending.failed_count(), 0);
-        let files = std::fs::read_dir(&ok_root)
-            .unwrap()
-            .filter(|e| {
-                e.as_ref()
-                    .unwrap()
-                    .path()
-                    .extension()
-                    .is_some_and(|x| x == "scln")
-            })
-            .count();
-        assert_eq!(files, 2, "both captures are on disk");
-    }
-}
+mod tests;

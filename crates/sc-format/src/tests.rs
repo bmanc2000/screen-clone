@@ -1,8 +1,12 @@
-use std::io::Cursor;
+use std::io::{Cursor, Read as _, Write as _};
+use std::path::PathBuf;
 
-use sc_core::{Object, Rect, Size};
+use sc_core::{DocumentId, Object, Rect, Size};
 use zip::write::SimpleFileOptions;
+use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
+use super::read::{Archive, Fit, decode_png, png_decoder, read_archive};
+use super::write::write_archive;
 use super::*;
 
 fn base(w: u32, h: u32) -> RgbaImage {

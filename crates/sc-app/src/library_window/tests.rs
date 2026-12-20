@@ -3,8 +3,10 @@ use std::path::Path;
 use eframe::egui;
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable as _;
-use sc_library::Library;
+use jiff::Timestamp;
+use sc_library::{Library, Scope};
 
+use super::filter::short_time;
 use super::*;
 
 fn now() -> Zoned {

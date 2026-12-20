@@ -37,6 +37,18 @@ sc-app ──┬──> sc-capture ──┐
 | `sc-capture` | `CaptureBackend` trait, Windows backend (monitors, windows, DPI, cursor), fake backend for tests | `xcap`, `windows-sys`, `image` |
 | `sc-app` | Tray, global hotkeys, overlay, editor and library UI, settings | `eframe`/`egui`, `global-hotkey`, `tray-icon`, `arboard`, `jiff`, `rfd`; `egui_kittest` and `tempfile` for tests |
 
+### Module layout (files kept under ~1,000 lines)
+
+- `sc-format/src`: `lib.rs` (constants, errors, `Manifest`, `Contents`, hashing, PNG and thumbnail
+  encoding), `read.rs` (`Archive` with its limits, image decoding, read entry points, `update_metadata`),
+  `write.rs` (`Carry`, archive encoding, the `save*` functions), `existing.rs` (`Existing`,
+  `Fingerprint`), `atomic.rs`, `tests.rs`. Public paths are unchanged (re-exported from `lib.rs`).
+- `sc-app/src`: `main.rs` (the `App`), `cli.rs` (arguments, `--open`, backend), `shell.rs`
+  (library index, Explorer, tray icon, window helpers), `output/` (`mod.rs` job types and `Worker`,
+  `pending.rs` `PendingSaves`, `saver.rs` the worker thread), `editor/` (`mod.rs`, `canvas.rs`,
+  `properties.rs`, `state/{mod,handles}.rs`, `view.rs`, `widgets.rs`), `library_window.rs` with
+  `library_window/{filter,paint}.rs`. Tests sit in `tests.rs` beside each.
+
 ### Dependency rules
 
 - Lower crates never depend on higher ones; `sc-core` depends on nothing in the workspace.

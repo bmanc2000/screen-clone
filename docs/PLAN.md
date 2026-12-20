@@ -448,9 +448,12 @@ Notes:
 
 ## M4 Full toolset
 
-- [ ] First, split oversized modules with no behaviour change (one commit): `sc-app/src/output.rs`
+- [x] First, split oversized modules with no behaviour change (one commit): `sc-app/src/output.rs`
   (2,288 lines), `editor/mod.rs` (1,595), `editor/state.rs` (1,272), `library_window.rs` (1,205),
   `main.rs` (1,168), `sc-format/src/lib.rs` (1,164); target under ~1,000 lines per file
+  - 2026-12-20: done as pure moves (289 tests, unchanged). Every source file is under 860 lines;
+    only the test-only files `output/tests.rs` (1,177) and `sc-format/src/tests.rs` (1,103) stay
+    larger. A few items became `pub(super)` where a moved piece is used by its siblings.
 - [ ] Callout, step (auto-numbering), highlight, pen
 - [ ] Blur/pixelate, spotlight, magnify (parametric, re-rendered from base)
 - [ ] Effects: border, shadow, torn edge
