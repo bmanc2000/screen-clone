@@ -249,19 +249,24 @@ impl Document {
         Ok(())
     }
 
-    /// True when the effects and output scale are within their limits: an upscale may not take
-    /// the whole canvas past [`effects::MAX_OUTPUT_SIDE`] or [`effects::MAX_OUTPUT_PIXELS`]
-    /// (checked against the canvas, so no crop can make it invalid later).
+    /// True when the effects and output scale are within their limits: an upscale, or any
+    /// effect, may not take the whole canvas's export past [`effects::MAX_OUTPUT_SIDE`] or
+    /// [`effects::MAX_OUTPUT_PIXELS`] (checked against the canvas, so no crop can make it
+    /// invalid later). Plain captures larger than that stay valid; they only cannot have
+    /// effects or be scaled up.
     pub fn frame_is_valid(&self) -> bool {
-        self.effects.is_valid()
-            && self.scale.is_none_or(|s| {
-                effects::valid_scale(s)
-                    && (s <= 1.0
-                        || effects::output_fits(
-                            u64::from(effects::scaled(self.canvas.width, s)),
-                            u64::from(effects::scaled(self.canvas.height, s)),
-                        ))
-            })
+        let s = self.scale.unwrap_or(1.0);
+        if !(self.effects.is_valid() && effects::valid_scale(s)) {
+            return false;
+        }
+        if s <= 1.0 && self.effects.is_none() {
+            return true;
+        }
+        let [top, right, bottom, left] = self.effects.margins();
+        effects::output_fits(
+            u64::from(effects::scaled(self.canvas.width, s)) + u64::from(left) + u64::from(right),
+            u64::from(effects::scaled(self.canvas.height, s)) + u64::from(top) + u64::from(bottom),
+        )
     }
 }
 
@@ -538,9 +543,15 @@ mod tests {
         ] {
             assert!(Document::from_json(bad).is_err(), "{bad}");
         }
-        // A large canvas without an upscale stays valid.
+        // A large canvas without an upscale stays valid, but cannot take effects.
         let big = Document::from_json(r#"{"canvas":{"width":30000,"height":100},"scale":0.5}"#);
         assert!(big.is_ok());
+        let plain = Document::from_json(r#"{"canvas":{"width":30000,"height":100}}"#);
+        assert!(plain.is_ok());
+        let framed = Document::from_json(
+            r##"{"canvas":{"width":30000,"height":100},"effects":{"border":{"width":1,"color":"#000000"}}}"##,
+        );
+        assert!(framed.is_err());
     }
 
     #[test]

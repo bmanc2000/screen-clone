@@ -13,8 +13,8 @@ coordinator updates [ARCHITECTURE.md](ARCHITECTURE.md) and the status table belo
 | M0 Skeleton | Done | `task test` and `task lint` pass locally and in CI |
 | M1 Capture | Done (manual multi-monitor checks pending) | A hotkey capture lands on the clipboard and in the library in under 1 s |
 | M2 Editor core | Done | A capture can be annotated and exported |
-| M3 `.scln` and library | In progress | Reopening a capture restores every annotation as editable |
-| M4 Full toolset | Not started | Every tool works in both themes |
+| M3 `.scln` and library | Done | Reopening a capture restores every annotation as editable |
+| M4 Full toolset | In review (PR #4) | Every tool works in both themes |
 | M5 Polish | Not started | Snagit can be uninstalled |
 
 ## M0 Skeleton
@@ -454,16 +454,78 @@ Notes:
   - 2026-12-20: done as pure moves (289 tests, unchanged). Every source file is under 860 lines;
     only the test-only files `output/tests.rs` (1,177) and `sc-format/src/tests.rs` (1,103) stay
     larger. A few items became `pub(super)` where a moved piece is used by its siblings.
-- [ ] Callout, step (auto-numbering), highlight, pen
-- [ ] Blur/pixelate, spotlight, magnify (parametric, re-rendered from base)
-- [ ] Effects: border, shadow, torn edge
-- [ ] Presets per tool, saved in settings
-- [ ] Image size / canvas resize; colour picker
-- [ ] Layers list with hide and lock
-- [ ] Golden images for every tool in both themes' defaults
+- [x] Callout, step (auto-numbering), highlight, pen
+- [x] Blur/pixelate, spotlight, magnify (parametric, re-rendered from base)
+- [x] Effects: border, shadow, torn edge
+- [x] Presets per tool, saved in settings
+- [x] Image size / canvas resize; colour picker
+- [x] Layers list with hide and lock
+- [x] Golden images for every tool in both themes' defaults
 - [ ] Independent code review; findings addressed
 
 Notes:
+
+- 2026-12-20 (branch `m4-tools`, draft PR #4): the full toolset, in checkpoints
+  (`cc33e3b`, `8973856`, `be1b372`, `f955c3a` and the docs commit).
+  - Tools (rail and shortcuts): callout C, step N, highlight H, blur B, spotlight S, magnify M,
+    pen P, colour picker I, alongside select V, arrow A, shape R, text T, crop X. The rail
+    scrolls when the window is short. Each tool's default style lives in `sc_core::StyleSlot`
+    (one per object family) so the editor, presets and golden tests share it.
+  - Callout: drag out the bubble (or click for a 220 px one) and type; the tail starts below
+    left and has its own handle; box handles resize the bubble only. Double-click or the
+    Text/Callout tool edits the text. Drawn as one path (rounded box plus a wedge to the tail),
+    white with dark text, a light edge and a shadow by default.
+  - Step: a click places the next value of the chosen sequence (1 2 3, A B C, a b c); press and
+    drag places and moves in one undo step. Deleting a badge renumbers the later ones of its
+    sequence in the same undo step. Values are capped at 99,999.
+  - Highlight: multiplies over light pixels and screens over dark ones (judged from the
+    base's average brightness under it), so the default yellow at 40 % reads on dark
+    screenshots too. Shift-to-snap to text lines is not built (follow-up).
+  - Pen: points are collected while drawing (shown as a preview; at most 20,000) and become
+    one object on release, simplified (Ramer–Douglas–Peucker at half a screen pixel) and drawn
+    as quadratic curves through the midpoints.
+  - Blur/pixelate: strength 4–60 px in the panel; patches are computed from the base, snapped
+    outwards to whole pixels and drawn opaque whatever the object's opacity; every pixelate
+    block averages a full block-sized window (a test caught 1×1 edge blocks leaking the
+    original pixel); strong blurs run on a box-averaged copy and scale back up. Computed
+    patches are cached per open image (16 entries, 256 MiB). The panel says what is and is not
+    hidden; README has the user-facing note.
+  - Spotlight: all spotlights render together at the first one's place in z-order, dimming
+    everything outside any of their rectangles (darkness = the strongest). Only a spotlight's
+    edge picks it on the canvas, so what it highlights stays clickable.
+  - Magnify: drag the area to magnify; the lens appears beside it at the chosen zoom (1.5–8×,
+    circle or square), inside the canvas when there is room. The lens moves and resizes; the
+    zoom slider changes the source area about its centre. It samples the base with every
+    visible redaction applied, so a lens cannot reveal a blurred area. Moving the source on
+    the canvas is not built (follow-up).
+  - Effects and image size (Ctrl+Alt+I or the top-bar button): output width (50/100/200 % or
+    any width within 16,384 px a side and 64 MP), canvas padding (colour or transparent),
+    border, torn edge (sides, depth) and drop shadow (blur, offset, strength). They are
+    document parameters applied after the annotations on export; the canvas shows them from a
+    preview rendered by the same pipeline at screen resolution. Annotations cannot be drawn in
+    the padding (they are clipped to the image).
+  - Presets: a row per tool at the top of the panel (click applies, right-click deletes, "Save
+    preset" adds the current style; at most 12 per tool) saved in
+    `%APPDATA%\ScreenClone\presets.json` on a background thread. Unreadable or oversized files
+    give the defaults; invalid styles are dropped.
+  - Colour picker: a click takes the base pixel's colour into the selection's style, or the
+    style of the tool the picker was opened from, and switches back to that tool.
+  - Layers: hide, lock, bring forward and send backward per row. A locked object cannot be
+    picked on the canvas, moved, resized, restyled or deleted; the panel greys out.
+  - Golden images: `tool_<name>_<light|dark>.png` for each of the ten tools with its default
+    style on a light and a dark screenshot-like background, and `tool_effects_*`.
+  - Performance (debug build, `layer_timing`): a 1920×1080 blur at radius 24 on a 4K capture
+    renders in 72 ms the first time and about 11 ms per redraw once cached; dragging other
+    objects still costs 0.4 ms per move. `sc-render` builds at opt-level 2 in the dev profile.
+  - Format: `effects` and `scale` are additive fields of `document.json` within format
+    version 1 (see ARCHITECTURE.md). New parameters read from files are range-checked in
+    `sc-core`.
+  - Not built / follow-ups: Image objects (the stored cursor) still draw a placeholder; rotation
+    handles; Shift-snap for highlights; dragging a magnifier's source; preset names; the
+    canvas fit ignores effect margins; the filmstrip tile of a document without a file shows
+    the base image (not an export).
+  - Not verified by hand: the interactive tools with a real capture (mouse drawing in the real
+    window, right-click preset menu, the effects window on a high-DPI display).
 
 ## M5 Polish
 
