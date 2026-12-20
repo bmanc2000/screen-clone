@@ -147,7 +147,9 @@ pub fn visuals(theme: Theme) -> Visuals {
     v.hyperlink_color = t.accent_text;
     v.error_fg_color = t.danger;
     v.selection.bg_fill = t.accent.gamma_multiply(0.45);
-    v.selection.stroke = Stroke::new(1.0, t.focus);
+    // egui draws a selected label's text in `selection.stroke`, on the accent tint: it must be
+    // body text, not `focus` (that gave 2.4:1 on the capture bar's selected "Region").
+    v.selection.stroke = Stroke::new(1.0, t.text);
     v.window_corner_radius = CornerRadius::same(8);
     v.menu_corner_radius = radius;
 

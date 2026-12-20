@@ -154,6 +154,12 @@ fn every_defined_pair_meets_wcag_aa_in_both_themes() {
                 over(v.selection.bg_fill, fill),
                 4.5,
             );
+            check(
+                &format!("selected label text over {n}"),
+                v.selection.stroke.color,
+                over(v.selection.bg_fill, fill),
+                4.5,
+            );
         }
     }
     assert!(
@@ -190,9 +196,15 @@ fn ui_code_has_no_raw_colours() {
     assert!(all.len() > 10, "scanned too few files: {}", all.len());
     for path in all {
         let text = std::fs::read_to_string(&path).unwrap();
-        for (i, line) in text.lines().enumerate() {
-            if line.contains("#[cfg(test)]") {
-                break; // inline test modules sit at the end of a file
+        let lines: Vec<&str> = text.lines().collect();
+        for (i, line) in lines.iter().enumerate() {
+            // Stop at an inline test module (they sit at the end of a file); a `#[cfg(test)]`
+            // on a single test-only item higher up does not end the scan.
+            let next = lines.get(i + 1).map_or("", |l| l.trim_start());
+            if line.contains("#[cfg(test)]")
+                && (next.starts_with("mod ") || next.starts_with("pub mod "))
+            {
+                break;
             }
             let code = line.split("//").next().unwrap_or("");
             let named = code
