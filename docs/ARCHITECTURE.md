@@ -137,7 +137,8 @@ assets/<sha256>.png   cursor and any other bitmap object
   the file and are serialised, so an older read never overwrites a newer one; only the
   start-up sync skips files by size and modification time. Only at start-up, before that sync,
   the app deletes our own stale temp files (`.<stem>.<pid>-<n>.<ext>.part`) and empty name
-  reservations older than a minute; later syncs (a watcher overflow) delete nothing. Watcher batches are applied after 300 ms of quiet or 2 s at most, and more than
+  reservations older than a minute; later syncs (a watcher overflow) delete nothing. Watcher
+  batches are applied after 300 ms of quiet or 2 s at most, and more than
   256 paths become a full sync.
 - Archives decompress at most 1 GiB in total; assets at most 32 MiB and thumbnails 16 MiB
   each. Thumbnails larger than 320 × 2048 are refused before decoding.
@@ -200,7 +201,7 @@ assets/<sha256>.png   cursor and any other bitmap object
 | 2026-12-19 | The trash time is the file's modification time, set when it is trashed | Survives index rebuilds without another field in the file |
 | 2026-12-19 | The editor opens a capture only after its `.scln` is written (on the worker) | "Persist first" without blocking the UI thread; costs the save time on capture-to-editor latency |
 | 2026-12-19 | The library is a second egui viewport; changes go through the output worker | Keeps file writes off the UI thread and in order with editor saves |
-| 2026-12-20 | A save checks the file's `document.json` hash against the version it started from; a mismatch saves the edits as a new capture | File times are too coarse to tell two quick saves apart, and tag edits and moves rewrite the file without touching annotations |
-| 2026-12-20 | A capture that could not be written is kept as a failed save for Retry and quit | It has no edits, so the "unsaved edits" path would drop it |
-| 2026-12-20 | Index path keys upper-case each BMP character (schema v3), compared component-wise in safe Rust | Matches NTFS name rules closer than lower-casing; the volume's exact upcase table needs Win32 calls, kept out of `sc-library` |
-| 2026-12-20 | Stale leftovers are deleted only at start-up | A sync mid-session (watcher overflow) must never touch files a save may be using |
+| 2026-12-19 | A save checks the file's `document.json` hash against the version it started from; a mismatch saves the edits as a new capture | File times are too coarse to tell two quick saves apart, and tag edits and moves rewrite the file without touching annotations |
+| 2026-12-19 | A capture that could not be written is kept as a failed save for Retry and quit | It has no edits, so the "unsaved edits" path would drop it |
+| 2026-12-19 | Index path keys upper-case each BMP character (schema v3), compared component-wise in safe Rust | Matches NTFS name rules closer than lower-casing; the volume's exact upcase table needs Win32 calls, kept out of `sc-library` |
+| 2026-12-19 | Stale leftovers are deleted only at start-up | A sync mid-session (watcher overflow) must never touch files a save may be using |
