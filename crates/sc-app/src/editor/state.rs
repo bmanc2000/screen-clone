@@ -422,8 +422,11 @@ impl EditorState {
         self.doc != self.saved
     }
 
-    /// Records `doc` (a snapshot taken for a save that has now succeeded) as saved.
+    /// Records `doc` (a snapshot taken for a save that has now succeeded) as saved. The open
+    /// document takes on the id it was written under (a save as a new capture gets a fresh
+    /// one), so later saves go to that file as that document; that is not an edit.
     pub fn mark_saved(&mut self, doc: Document) {
+        self.doc.id = doc.id;
         self.saved = doc;
     }
 
@@ -1250,5 +1253,20 @@ mod tests {
             !e.is_edited(),
             "undoing back to the saved state is not an edit"
         );
+    }
+
+    #[test]
+    fn a_save_under_a_new_id_gives_the_document_that_id() {
+        let mut e = editor();
+        e.set_tool(Tool::Shape);
+        drag(&mut e, Point::new(10.0, 10.0), Point::new(60.0, 60.0));
+        // Saved as a new capture: the file holds the document under a fresh id.
+        let mut written = e.doc().clone();
+        written.id = Some(sc_core::DocumentId::new());
+        e.mark_saved(written.clone());
+        assert_eq!(e.doc().id, written.id);
+        assert!(!e.is_edited(), "taking on the id is not an edit");
+        e.undo();
+        assert_eq!(e.doc().id, written.id, "undo keeps the id");
     }
 }

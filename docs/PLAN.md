@@ -294,19 +294,157 @@ Notes:
 
 ## M3 `.scln` and library
 
-- [ ] `sc-format` writer and reader, atomic save, version checks
-- [ ] Assets by SHA-256; thumbnail and flattened render on save
-- [ ] Round-trip, corrupt-file and size tests
-- [ ] `sc-library`: SQLite schema, migrations, index build and rebuild
-- [ ] Folder watcher keeps the index current
-- [ ] Search across name, window title, app, URL, tags
-- [ ] Tags, favourites, trash with 30-day purge
-- [ ] Library window: sidebar filters, grid/list, details panel, actions
-- [ ] Editor filmstrip of recent captures
-- [ ] Captures saved as `.scln` before the editor opens
-- [ ] Independent code review; findings addressed
+- [x] `sc-format` writer and reader, atomic save, version checks
+- [x] Assets by SHA-256; thumbnail and flattened render on save
+- [x] Round-trip, corrupt-file and size tests
+- [x] `sc-library`: SQLite schema, migrations, index build and rebuild
+- [x] Folder watcher keeps the index current
+- [x] Search across name, window title, app, URL, tags
+- [x] Tags, favourites, trash with 30-day purge
+- [x] Library window: sidebar filters, grid/list, details panel, actions
+- [x] Editor filmstrip of recent captures
+- [x] Captures saved as `.scln` before the editor opens
+- [x] Independent code review; findings addressed
 
 Notes:
+
+- 2026-12-19 (branch `m3-library`): `.scln` format, library index and library window built.
+  - `sc-format`: `Contents` (document with metadata, base image and its PNG bytes, assets by
+    SHA-256) is written with `write_to`/`save`/`save_new` and read with `read`, plus partial
+    reads for the library (`read_summary` without decoding images, `read_thumbnail`,
+    `read_flattened`) and `update_metadata`, which rewrites only `metadata.json`. The atomic
+    file helpers from M1's `output.rs` moved to `sc_format::atomic` (reserve a name with
+    `create_new`, write a hidden temp file in the same folder, rename with retries on sharing
+    violations, fall back to the next free name) and are used for every save, Save as and
+    export. Format decisions (limits, entry-name checks, tags in `metadata.json`) are in
+    ARCHITECTURE.md.
+  - `sc-library`: `Library::open(root, db)` (both injectable; tests use temp folders),
+    `sync`/`rebuild`/`refresh_path`, `search(Query)` with scope (all, favourites, trash), text,
+    date range, app, tag, sort and limit, `counts` for the sidebar, `add_tag`/`remove_tag`/
+    `set_favorite`, `move_to_trash`/`restore`/`purge_trash`, and `watch::watch` (notify,
+    recursive, debounced; a rescan event, an error or an event on the folder or trash itself
+    triggers a full sync). A revision counter tells views when to query again.
+  - App: a capture is copied and written as `YYYY-MM-DD_HH-MM-SS.scln` (with `_2`… on clashes)
+    and indexed on the output worker, then opened. Metadata comes from the snapshot: capture
+    time (UTC, RFC 3339), the app and title of the window under the middle of the region, the
+    monitor's name and scale. The editor saves back into the same file (Ctrl+S or the Save
+    button); switching captures (filmstrip, library, a new capture) saves unsaved edits first,
+    tracked by generation in `output::PendingSaves` until written, with the M2 alert bar and
+    Retry on failure; quitting writes unsaved and pending saves on the UI thread. Save as and
+    Ctrl+E (`_edited.png` next to the captures, not indexed) no longer count as saving the
+    document. `--open` accepts a `.scln` (saves back to it) or an image (saved as a new
+    capture on Ctrl+S).
+  - Library window (a second viewport; tray "Open library", the editor's Library button and the
+    Open-library hotkey): sidebar with New capture, All captures, Favourites, Last 7 days,
+    Trash, Today, This week, years, source apps and tags with counts; header with count,
+    search, sort (newest, oldest, name) and grid/list; cards grouped Today / Yesterday /
+    Earlier this week / Earlier this month / month; details panel with preview, metadata, tags
+    (click a chip to remove, "+ Tag" to add), favourite star, Open in editor (also
+    double-click), Copy image, Export (Save as dialog for the flattened image), Show in
+    Explorer (`explorer /select,"…"`), Move to Trash or Restore. Changes run on the output
+    worker, after any queued save; if the open document is trashed or restored, later saves
+    follow it. Thumbnails load on a background thread into a 400-texture cache keyed by path
+    and modification time.
+  - Filmstrip: up to 30 recent captures from the index with thumbnails; the open one is
+    outlined; clicking another switches to it.
+  - Tests: 20 in `sc-format` (round trip, layout and compression, 320 px thumbnails, no
+    bitmaps in JSON, asset dedupe and tampering, each missing part, corrupt/truncated/flipped
+    bytes, newer versions, unknown fields and entries, unsafe names, oversized entries, canvas
+    mismatch, atomic save, metadata-only rewrite; atomic helpers including a briefly locked
+    target); 11 in `sc-library` (schema, newer-schema rebuild, sync, non-`.scln` and broken
+    files, case-insensitive and Unicode search, filters and sorting, tags and favourites
+    surviving an index rebuild, counts, trash/restore/purge, offline changes, and the watcher
+    following add/modify/rename/move-to-trash/delete with 10 s timeouts); in `sc-app`, worker
+    tests on temp folders (capture saved and indexed, save back keeping library tags, unsaved
+    documents saved new, failed saves, pending saves, library jobs, export), reopening a saved
+    document restores editable annotations, thumbnails, date grouping and filter ranges, and
+    `egui_kittest` tests of the library window (sidebar filters, search, details actions,
+    trash and restore). An `#[ignore]`d test renders the library in both themes
+    (`cargo test -p sc-app library_window::tests::screenshot -- --ignored`, output in
+    `SC_SHOT_DIR`); the result matches the mocks' layout.
+  - Not done / follow-ups: the cursor is still drawn into the pixels rather than stored as an
+    Image object with an asset (the renderer draws Image objects as placeholders until M4);
+    no URL is captured (nothing provides one yet); subfolders of the library are not indexed;
+    PNGs from M1/M2 are not imported; capture-to-editor now includes the `.scln` write
+    (PNG encode of base and flattened image plus thumbnail), to be measured in the M5
+    performance pass; no keyboard shortcuts in the library window yet.
+  - Not verified by hand: the interactive library window (mouse use, Explorer, Export
+    dialog, clipboard), filmstrip switching, and capture → editor → Ctrl+S → library with a
+    real capture. The app was started and ran without errors (index created and synced).
+
+- 2026-12-19 (review fixes, separate review agent): 10 findings and 2 nits addressed.
+  - Trash: if the trash time cannot be stamped the move is undone; the index records
+    `trashed_at` (schema v2, which rebuilds the index) and the purge needs both it and the file
+    time to be over 30 days old, so future times, a skewed clock and files moved into `Trash`
+    by Explorer are safe (tests for each).
+  - Quit: the last saves are queued behind everything in flight (captures included), then the
+    worker is stopped with a `Shutdown` job and joined (30 s timeout, logged); also on
+    `on_exit`. Nothing runs saves in parallel any more (test: quitting with five captures
+    queued writes all five).
+  - Saves: an existing file that cannot be read is retried briefly and the save then fails
+    (kept for retry) instead of overwriting library tags; the worker remembers the moves it
+    made, so a save queued before a trash or restore follows the file; a file deleted outside
+    the app is saved as a new capture with a message, not silently recreated; a document
+    without a file keeps the one its first save created (no `_2`). Tests for each.
+  - Limits: 1 GiB decompressed per archive, 32 MiB per asset, 16 MiB per thumbnail entry;
+    thumbnails over 320 × 2048 are refused with decode limits before any texture is made.
+  - Index: refreshes are serialised and explicit ones always re-read (file times are only as
+    fine as the system timer, so two quick saves can share one; found by the new concurrency
+    test); keys are case-insensitive on Windows; tags load in batched queries; `entry` looks
+    up by key; watcher batches flush after 2 s at most and turn into a full sync above 256
+    paths; start-up removes our stale `.part` files and empty reservations older than a minute.
+  - Library window: search waits for a 200 ms pause in typing; the grid and list draw only the
+    rows in view (test: 300 captures lay out fewer than 60 cards). Queries still run on the UI
+    thread, but only when the index, filter, sort or applied search changes. Timings with
+    5000 captures (debug build; `five_thousand_captures` tests in sc-library and sc-app, run
+    with `--ignored --nocapture`): first sync 5.0 s, unchanged sync 110 ms, search of all
+    16 ms, text search 16 ms, counts 4 ms, entry 0.06 ms; a library frame that re-queries
+    20 ms, other frames 3 ms.
+  - Declined: moving queries off the UI thread (the change-only, debounced queries cost about
+    20 ms in a debug build at 5000 captures; revisit if libraries grow much larger). A missing
+    file is saved as a new capture rather than failing the save, so edits are never stuck in
+    memory.
+
+- 2026-12-19 (review rounds 2-7, `/bc-code-review` on PR #3; resolutions posted per round):
+  the guard against overwriting is now the document's identity, not its path.
+  - Round 2 (14 rows): a capture whose file could not be written is kept as a failed save for
+    Retry and quit; a save replaces its file only when the file's `document.json` hash matches
+    the version the save started from, else it is saved as a new capture; `--open` resolves
+    relative paths; a file deleted with saves queued gives one new capture, not several;
+    assets of unknown objects are kept; PNG decoding counts against the memory budget; stale
+    leftovers are cleaned only at start-up.
+  - Round 3: an older retry arriving after a newer save of the same document is skipped, not
+    saved as a copy; the move map is not followed while a file exists at the old path; skipped
+    assets of unknown objects are carried raw from the same document's file; the 512 MiB
+    capture cap counts failed, waiting and in-flight saves and captures; `.scln` PNGs must be
+    8-bit RGBA, and the decoded buffer is reserved against the allocation limit.
+  - Round 4: every document carries a UUID in `document.json` and a save replaces a file only
+    when the ids match (then the version check), so a stale path can never overwrite another
+    capture; assets are carried only from a file with the same id; PNG `max_alloc` is set to
+    the slack before the header is read.
+  - Round 5: just before replacing, a save re-checks the file's length and modification time
+    from before it was read and saves as a new capture if another program changed it; carried
+    raw assets are capped at 1 GiB compressed in total; a save that cannot be sent (worker
+    stopped) is failed again for retry, and captures are then refused with "saving is
+    unavailable"; the editor takes on the id a save was actually written under. Tests for each
+    (`task test`: 279 passed, 6 skipped).
+  - Round 6: when the worker stops, waiting saves become failed and in-flight captures are
+    reported lost, and `snapshot` refuses captures once the worker is gone; carried assets are
+    chosen from the central directory and a damaged entry is dropped instead of failing the
+    save; the re-check before a replace also compares the id and a hash of `document.json` +
+    `metadata.json`, with separate wording when the file cannot be read; a declined replace
+    carries assets into the new capture from the encoded archive; carry caps are 32 MiB per
+    entry and 256 MiB in total, reserved up front (`task test`: 288 passed, 6 skipped).
+  - Round 7 (final gate, 2 findings): carried entries' comments and extra fields now count
+    toward the per-entry and total caps and the reserve estimate (test with a large comment;
+    `task test`: 289 passed, 6 skipped).
+    Declined: a replace declined because the file changed in place during the encode gives a
+    new capture without the unknown objects' assets; the original file is not replaced and
+    keeps them, and unknown object types exist only in future builds. Streaming archives to
+    disk (M5) removes the remaining in-memory carry findings.
+  - Declined: rendering before the decision costs time on superseded retries only; a
+    single-instance guard (see the decisions log in ARCHITECTURE.md for the cross-process
+    limit that remains).
 
 ## M4 Full toolset
 
@@ -328,6 +466,8 @@ Notes:
 - [ ] `.snagx` import (single file and whole folder)
 - [ ] Installer (`task package`) and start-with-Windows option
 - [ ] Performance pass: capture-to-editor under 1 s on a 4K monitor
+- [ ] Stream `.scln` archives straight to the `.part` file instead of building them in memory
+  (removes the carry memory findings from M3 review rounds 6-7)
 - [ ] Independent code review; findings addressed
 
 Notes:

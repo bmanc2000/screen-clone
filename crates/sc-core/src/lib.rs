@@ -32,6 +32,13 @@ pub struct Metadata {
     pub monitor: String,
     /// Windows display scale, 1.0 = 100 %. Never zero.
     pub scale_factor: f32,
+    /// Library tags, in the order they were added. Kept in the file (not only the library
+    /// index) so a rebuilt index keeps them.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+    /// Marked as a favourite in the library.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub favorite: bool,
 }
 
 impl Default for Metadata {
@@ -43,6 +50,8 @@ impl Default for Metadata {
             url: None,
             monitor: String::new(),
             scale_factor: 1.0,
+            tags: Vec::new(),
+            favorite: false,
         }
     }
 }
@@ -67,6 +76,13 @@ pub struct Document {
     /// See [`DOCUMENT_FORMAT_VERSION`].
     #[serde(default = "default_version")]
     pub format_version: u32,
+    /// The document's identity, assigned once when it is created ([`Document::new`]) and kept
+    /// through every save, move and tag change. A save only ever replaces a file holding the
+    /// same id, so it can never overwrite another capture that happens to sit at the path it
+    /// expected (a stale path after a move, or a freed name reused). `None` only in files
+    /// written before ids existed; such a file never matches any document, not even itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<DocumentId>,
     /// Size of `base.png` in pixels.
     pub canvas: Size,
     /// Non-destructive crop in base-image pixels; `None` shows the whole image.
@@ -88,6 +104,32 @@ pub struct Document {
     pub metadata: Metadata,
 }
 
+/// The identity of a [`Document`]: a random (v4) UUID.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct DocumentId(pub uuid::Uuid);
+
+impl DocumentId {
+    /// A new, random id.
+    pub fn new() -> Self {
+        Self(uuid::Uuid::new_v4())
+    }
+}
+
+impl Default for DocumentId {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Document {
+    /// True when `self` and `other` are known to be the same document: both have an id and
+    /// the ids are equal. A missing id never matches.
+    pub fn same_identity(&self, other: &Self) -> bool {
+        self.id.is_some() && self.id == other.id
+    }
+}
+
 fn default_version() -> u32 {
     DOCUMENT_FORMAT_VERSION
 }
@@ -98,6 +140,8 @@ fn default_version() -> u32 {
 struct RawDocument {
     #[serde(default = "default_version")]
     format_version: u32,
+    #[serde(default)]
+    id: Option<DocumentId>,
     canvas: Size,
     #[serde(default)]
     crop: Option<Rect>,
@@ -125,6 +169,7 @@ impl Document {
         }
         let doc = Self {
             format_version: raw.format_version,
+            id: raw.id,
             canvas: raw.canvas,
             crop: raw.crop,
             objects,
@@ -202,6 +247,7 @@ impl Document {
     pub fn new(canvas: Size) -> Self {
         Self {
             format_version: DOCUMENT_FORMAT_VERSION,
+            id: Some(DocumentId::new()),
             canvas,
             crop: None,
             objects: Vec::new(),
@@ -374,6 +420,20 @@ mod tests {
             d.to_json(),
             Err(DocumentError::Invalid(ValidationError::BadCrop))
         ));
+    }
+
+    #[test]
+    fn documents_have_their_own_identity() {
+        let a = Document::new(Size::new(10, 10));
+        let b = Document::new(Size::new(10, 10));
+        assert!(a.id.is_some() && a.id != b.id);
+        assert!(a.same_identity(&a.clone()) && !a.same_identity(&b));
+        let back = Document::from_json(&a.to_json().unwrap()).unwrap();
+        assert!(back.same_identity(&a));
+        // A file from before ids existed matches nothing, not even itself.
+        let old = Document::from_json(r#"{"canvas":{"width":10,"height":10}}"#).unwrap();
+        assert!(old.id.is_none() && !old.same_identity(&old.clone()));
+        assert!(!old.to_json().unwrap().contains("\"id\""));
     }
 
     #[test]

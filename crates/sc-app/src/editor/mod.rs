@@ -6,8 +6,10 @@
 
 pub mod state;
 pub mod view;
-mod widgets;
+pub mod widgets;
 
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -16,10 +18,11 @@ use eframe::egui::{
     PointerButton, Pos2, Rect, Sense, Stroke, StrokeKind, TextureHandle, TextureOptions, Ui, Vec2,
     pos2, vec2,
 };
-use sc_core::{Document, LineCap, Object, ObjectKind, Point, ShapeKind, Size, Style};
+use sc_core::{Document, LineCap, Object, ObjectKind, Point, ShapeKind, Style};
 use sc_render::{FontBook, PixelRect};
 
 use crate::theme;
+use crate::thumbs::Thumbnails;
 use state::{EditorState, Handle, PRESETS, SWATCHES, Tool};
 use view::{Mapping, View};
 use widgets::{Icon, icon_button, icon_text_button, paint_icon, segmented, swatch, toggle};
@@ -32,33 +35,59 @@ pub const TOP_BAR: f32 = 52.0;
 /// How long a status message stays on the canvas.
 const STATUS_TTL: Duration = Duration::from_secs(6);
 
+/// Most captures the filmstrip shows.
+pub const FILMSTRIP_LEN: usize = 30;
+
 /// Something the editor asks the app to do.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
     NewCapture,
     OpenLibrary,
     Copy,
+    /// Save the document into its `.scln` (Ctrl+S).
+    Save,
     SaveAs,
     QuickExport,
-    /// Retry the exports reported in the alert bar.
-    RetryExports,
+    /// Retry the saves reported in the alert bar.
+    RetrySaves,
+    /// Switch to another capture from the filmstrip.
+    OpenCapture(PathBuf),
 }
 
-/// What the app needs to export the current image.
+/// What the app needs to save or export the current document.
 #[derive(Debug, Clone)]
 pub struct Export {
     pub doc: Document,
     pub image: Arc<image::RgbaImage>,
+    /// `image` as PNG, the bytes of `base.png`.
+    pub base_png: Arc<[u8]>,
+    /// Bitmaps referenced by Image objects, by SHA-256.
+    pub assets: BTreeMap<String, Arc<[u8]>>,
+    /// The document's `.scln` file; `None` until it has one.
+    pub path: Option<PathBuf>,
     /// File stem suggested for saving, e.g. `2026-12-19_10-04-31`.
     pub name: String,
     /// Which opened document this is: unique per [`Editor::open`], unlike `name`, which two
     /// captures in the same second share.
     pub generation: u64,
+    /// The version of the annotations in `path` this document was opened from or last saved
+    /// as (see [`sc_format::document_version`]); a save only replaces that version.
+    pub version: Option<String>,
+    /// Unique per export, increasing: tells two saves of the same document apart.
+    pub seq: u64,
 }
+
+/// Source of [`Export::seq`].
+static EXPORT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 struct OpenImage {
     state: EditorState,
     image: Arc<image::RgbaImage>,
+    base_png: Arc<[u8]>,
+    assets: BTreeMap<String, Arc<[u8]>>,
+    path: Option<PathBuf>,
+    /// See [`Export::version`].
+    version: Option<String>,
     /// The image premultiplied, for rendering canvas tiles. `None` only for an empty image.
     pixels: Option<sc_render::Pixmap>,
     name: String,
@@ -105,6 +134,9 @@ pub struct Editor {
     alert: Option<String>,
     /// A new text box is still claiming keyboard focus from the click that opened it.
     focus_settling: bool,
+    /// Recent library captures for the filmstrip, newest first.
+    recent: Vec<sc_library::Entry>,
+    thumbs: Option<Thumbnails>,
 }
 
 impl std::fmt::Debug for Editor {
@@ -139,26 +171,61 @@ impl Editor {
             generation: 0,
             alert: None,
             focus_settling: false,
+            recent: Vec::new(),
+            thumbs: None,
         }
     }
 
-    /// Opens `image` for editing, replacing whatever was open.
-    pub fn open(&mut self, ctx: &egui::Context, image: image::RgbaImage, name: String) {
+    /// Opens a plain `image` (not yet saved anywhere) for editing, replacing whatever was open.
+    ///
+    /// # Errors
+    /// When the image cannot be encoded (it is empty).
+    #[cfg(test)]
+    pub fn open(
+        &mut self,
+        ctx: &egui::Context,
+        image: image::RgbaImage,
+        name: String,
+    ) -> Result<(), sc_format::FormatError> {
+        let doc = Document::new(sc_core::Size::new(image.width(), image.height()));
+        let contents = sc_format::Contents::new(doc, image)?;
+        self.open_contents(ctx, contents, None, None, name);
+        Ok(())
+    }
+
+    /// Opens a document for editing, replacing whatever was open. `path` is its `.scln` file,
+    /// which Save writes back to, and `version` the version of the annotations read from it.
+    pub fn open_contents(
+        &mut self,
+        ctx: &egui::Context,
+        contents: sc_format::Contents,
+        path: Option<PathBuf>,
+        version: Option<String>,
+        name: String,
+    ) {
         self.generation += 1;
-        let size = Size::new(image.width(), image.height());
+        let sc_format::Contents {
+            document,
+            base: image,
+            base_png,
+            assets,
+        } = contents;
         let base = ctx.load_texture(
             "editor-base",
             display_image(ctx, &image),
             TextureOptions::LINEAR,
         );
-        let doc = Document::new(size);
         let fonts = self.fonts.clone();
         let measure: state::Measure =
             Arc::new(move |s: &Style, t: &str, w: f32| sc_render::measure_text(&fonts, s, t, w));
         let pixels = sc_render::premultiplied(&image);
         self.open = Some(OpenImage {
-            state: EditorState::new(doc, measure),
-            image: Arc::new(image),
+            state: EditorState::new(document, measure),
+            image,
+            base_png,
+            assets,
+            path,
+            version,
             pixels,
             name,
             generation: self.generation,
@@ -169,15 +236,44 @@ impl Editor {
         self.focused_text = None;
     }
 
+    /// The open document's file.
+    pub fn path(&self) -> Option<&Path> {
+        self.open.as_ref()?.path.as_deref()
+    }
+
+    /// The open document's file moved (to or from the trash): save there from now on.
+    pub fn retarget(&mut self, from: &Path, to: &Path) {
+        if let Some(o) = self.open.as_mut().filter(|o| {
+            o.path
+                .as_deref()
+                .is_some_and(|p| sc_library::same_path(p, from))
+        }) {
+            o.path = Some(to.to_path_buf());
+        }
+    }
+
+    /// The captures the filmstrip lists, newest first.
+    pub fn set_recent(&mut self, recent: Vec<sc_library::Entry>) {
+        self.recent = recent;
+    }
+
+    /// Where the filmstrip gets its thumbnails.
+    pub fn set_thumbnails(&mut self, thumbs: Thumbnails) {
+        self.thumbs = Some(thumbs);
+    }
+
     /// True when the open image has edits that were not saved or exported.
     pub fn is_edited(&self) -> bool {
         self.open.as_ref().is_some_and(|o| o.state.is_edited())
     }
 
-    /// Marks `doc` as saved if it belongs to the document still open (`generation`).
-    pub fn mark_saved(&mut self, generation: u64, doc: Document) {
+    /// Marks `doc` as saved to `path`, as annotations `version`, if it belongs to the
+    /// document still open (`generation`).
+    pub fn mark_saved(&mut self, generation: u64, doc: Document, path: PathBuf, version: String) {
         if let Some(o) = self.open.as_mut().filter(|o| o.generation == generation) {
             o.state.mark_saved(doc);
+            o.path = Some(path);
+            o.version = Some(version);
         }
     }
 
@@ -214,8 +310,13 @@ impl Editor {
         Some(Export {
             doc: open.state.doc().clone(),
             image: Arc::clone(&open.image),
+            base_png: Arc::clone(&open.base_png),
+            assets: open.assets.clone(),
+            path: open.path.clone(),
             name: open.name.clone(),
             generation: open.generation,
+            version: open.version.clone(),
+            seq: EXPORT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         })
     }
 
@@ -255,7 +356,7 @@ impl Editor {
                     ui.horizontal(|ui| {
                         ui.label(egui::RichText::new(alert).color(t.text));
                         if ui.button("Retry").clicked() {
-                            actions.push(Action::RetryExports);
+                            actions.push(Action::RetrySaves);
                         }
                     });
                 });
@@ -280,7 +381,7 @@ impl Editor {
                     .fill(t.surface)
                     .inner_margin(egui::Margin::symmetric(16, 12)),
             )
-            .show(ui, |ui| self.filmstrip(ui));
+            .show(ui, |ui| self.filmstrip(ui, &mut actions));
         egui::Panel::left("editor-tools")
             .exact_size(TOOL_RAIL)
             .resizable(false)
@@ -340,8 +441,12 @@ impl Editor {
         let shortcut = |m: Modifiers, k: Key| KeyboardShortcut::new(m, k);
         let ctrl_shift = Modifiers::COMMAND | Modifiers::SHIFT;
         ui.input_mut(|i| {
+            // Ctrl+Shift+S first: Ctrl+S would match it too.
             if i.consume_shortcut(&shortcut(ctrl_shift, Key::S)) {
                 actions.push(Action::SaveAs);
+            }
+            if i.consume_shortcut(&shortcut(Modifiers::COMMAND, Key::S)) {
+                actions.push(Action::Save);
             }
             if i.consume_shortcut(&shortcut(Modifiers::COMMAND, Key::E)) {
                 actions.push(Action::QuickExport);
@@ -421,6 +526,7 @@ impl Editor {
         }
     }
 
+    #[allow(clippy::too_many_lines)] // one bar, left to right
     fn top_bar(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
         let has_doc = self.open.is_some();
         ui.horizontal_centered(|ui| {
@@ -496,11 +602,17 @@ impl Editor {
                     {
                         actions.push(Action::QuickExport);
                     }
-                    if icon_text_button(ui, Icon::Save, "Save as", false)
-                        .on_hover_text("Ctrl+Shift+S")
+                    if icon_text_button(ui, Icon::Export, "Save as", false)
+                        .on_hover_text("Save as PNG, JPEG, WebP or BMP (Ctrl+Shift+S)")
                         .clicked()
                     {
                         actions.push(Action::SaveAs);
+                    }
+                    if icon_text_button(ui, Icon::Save, "Save", false)
+                        .on_hover_text("Save the capture with its annotations (Ctrl+S)")
+                        .clicked()
+                    {
+                        actions.push(Action::Save);
                     }
                     if icon_text_button(ui, Icon::Copy, "Copy", false)
                         .on_hover_text("Ctrl+C")
@@ -540,42 +652,60 @@ impl Editor {
         });
     }
 
-    fn filmstrip(&mut self, ui: &mut Ui) {
+    fn filmstrip(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
         let t = *theme::tokens(ui.ctx().theme());
         let Some(open) = &self.open else { return };
+        let current = open.path.as_deref();
         ui.horizontal_centered(|ui| {
             ui.vertical(|ui| {
                 ui.add_space(14.0);
                 ui.label(egui::RichText::new("Recent").strong().color(t.text));
-                ui.label(egui::RichText::new("1 capture").small().color(t.text_muted));
+                let n = self.recent.len();
+                ui.label(
+                    egui::RichText::new(format!("{n} capture{}", if n == 1 { "" } else { "s" }))
+                        .small()
+                        .color(t.text_muted),
+                );
             });
             ui.add_space(24.0);
-            let (rect, _) = ui.allocate_exact_size(vec2(120.0, 70.0), Sense::hover());
-            let img = open.image.as_ref();
-            #[allow(clippy::cast_precision_loss)]
-            let aspect = img.width() as f32 / img.height().max(1) as f32;
-            let thumb = fit_rect(rect.shrink(3.0), aspect);
-            ui.painter()
-                .rect_filled(rect, CornerRadius::same(6), t.surface_2);
-            ui.painter().image(
-                open.base.id(),
-                thumb,
-                Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)),
-                Color32::WHITE,
-            );
-            ui.painter().rect_stroke(
-                rect,
-                CornerRadius::same(6),
-                Stroke::new(2.0, t.accent),
-                StrokeKind::Inside,
-            );
-            ui.add_space(16.0);
-            ui.label(
-                egui::RichText::new(
-                    "The capture library and filmstrip arrive in milestones M3 and M4.",
-                )
-                .color(t.text_muted),
-            );
+            egui::ScrollArea::horizontal()
+                .id_salt("filmstrip")
+                .show(ui, |ui| {
+                    ui.horizontal_centered(|ui| {
+                        ui.spacing_mut().item_spacing.x = 10.0;
+                        // A document without a file (or not listed yet) is shown first.
+                        if !self
+                            .recent
+                            .iter()
+                            .any(|e| current.is_some_and(|c| sc_library::same_path(c, &e.path)))
+                        {
+                            #[allow(clippy::cast_precision_loss)]
+                            let aspect =
+                                open.image.width() as f32 / open.image.height().max(1) as f32;
+                            film_tile(ui, &t, Some((&open.base, aspect)), true, &open.name);
+                        }
+                        for e in &self.recent {
+                            let tex = self
+                                .thumbs
+                                .as_ref()
+                                .and_then(|th| th.get(ui.ctx(), &e.path, e.modified_ns));
+                            #[allow(clippy::cast_precision_loss)]
+                            let aspect = e.width as f32 / e.height.max(1) as f32;
+                            let selected =
+                                current.is_some_and(|c| sc_library::same_path(c, &e.path));
+                            let resp = film_tile(
+                                ui,
+                                &t,
+                                tex.as_ref().map(|x| (x, aspect)),
+                                selected,
+                                e.title(),
+                            );
+                            if resp.clicked() && !selected {
+                                actions.push(Action::OpenCapture(e.path.clone()));
+                            }
+                        }
+                    });
+                });
         });
     }
 
@@ -1357,6 +1487,42 @@ fn display_image(ctx: &egui::Context, img: &image::RgbaImage) -> ColorImage {
     );
     let small = image::imageops::resize(img, sw, sh, image::imageops::FilterType::Triangle);
     ColorImage::from_rgba_unmultiplied([sw as usize, sh as usize], small.as_raw())
+}
+
+/// One filmstrip thumbnail: 120 × 70, outlined when it is the open document.
+fn film_tile(
+    ui: &mut Ui,
+    t: &theme::Tokens,
+    image: Option<(&TextureHandle, f32)>,
+    selected: bool,
+    label: &str,
+) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(120.0, 70.0), Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, selected, label));
+    let resp = resp.on_hover_text(label);
+    let fill = if resp.hovered() {
+        t.border
+    } else {
+        t.surface_2
+    };
+    ui.painter().rect_filled(rect, CornerRadius::same(6), fill);
+    if let Some((tex, aspect)) = image {
+        ui.painter().image(
+            tex.id(),
+            fit_rect(rect.shrink(3.0), aspect),
+            Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)),
+            Color32::WHITE,
+        );
+    }
+    if selected {
+        ui.painter().rect_stroke(
+            rect,
+            CornerRadius::same(6),
+            Stroke::new(2.0, t.accent),
+            StrokeKind::Inside,
+        );
+    }
+    resp
 }
 
 /// The largest rect with `aspect` (w / h) centred in `r`.

@@ -25,7 +25,7 @@ fn harness() -> Harness<'static, TestApp> {
                     theme::install(ui.ctx());
                     let img =
                         image::RgbaImage::from_pixel(400, 300, image::Rgba([200, 210, 220, 255]));
-                    app.editor.open(ui.ctx(), img, "test".into());
+                    app.editor.open(ui.ctx(), img, "test".into()).unwrap();
                     opened = true;
                 }
                 let actions = app.editor.show(ui, |_| {});
@@ -171,6 +171,21 @@ fn export_buttons_and_shortcuts_raise_actions() {
             && a.contains(&Action::QuickExport),
         "{a:?}"
     );
+    assert!(
+        !a.contains(&Action::Save),
+        "Ctrl+Shift+S is not Ctrl+S: {a:?}"
+    );
+    h.key_press_modifiers(Modifiers::COMMAND, Key::S);
+    h.run();
+    h.get_by_label("Save").click();
+    h.run();
+    let saves = h
+        .state()
+        .actions
+        .iter()
+        .filter(|a| **a == Action::Save)
+        .count();
+    assert_eq!(saves, 2);
 }
 
 #[test]
@@ -257,19 +272,73 @@ fn saved_results_only_apply_to_their_own_document() {
         st.pointer_up();
     };
     // Two captures in the same second share a name.
-    ed.open(&ctx, img(), "2026-12-19_10-00-00".into());
+    ed.open(&ctx, img(), "2026-12-19_10-00-00".into()).unwrap();
     edit(&mut ed);
     let first = ed.take_unsaved().unwrap();
-    ed.open(&ctx, img(), "2026-12-19_10-00-00".into());
+    ed.open(&ctx, img(), "2026-12-19_10-00-00".into()).unwrap();
     edit(&mut ed);
     assert_ne!(first.generation, ed.export().unwrap().generation);
     // The first document's export finishing late must not clear the second's edits.
     let current = ed.export().unwrap().doc;
-    ed.mark_saved(first.generation, current);
+    ed.mark_saved(first.generation, current, "first.scln".into(), "v1".into());
     assert!(ed.is_edited());
+    assert_eq!(ed.path(), None, "nor give it the first document's file");
     let second = ed.export().unwrap();
-    ed.mark_saved(second.generation, second.doc);
+    ed.mark_saved(
+        second.generation,
+        second.doc,
+        "second.scln".into(),
+        "v2".into(),
+    );
+    assert_eq!(ed.export().unwrap().version.as_deref(), Some("v2"));
     assert!(!ed.is_edited());
+    assert_eq!(ed.path(), Some(std::path::Path::new("second.scln")));
+    // Moving the file to the trash moves where later saves go.
+    ed.retarget(
+        std::path::Path::new("second.scln"),
+        std::path::Path::new("Trash/second.scln"),
+    );
+    assert_eq!(
+        ed.export().unwrap().path.as_deref(),
+        Some(std::path::Path::new("Trash/second.scln"))
+    );
+}
+
+#[test]
+fn reopening_a_saved_document_restores_editable_annotations() {
+    use sc_core::Point;
+    let ctx = egui::Context::default();
+    let mut ed = Editor::new(FontBook::bundled());
+    let img = image::RgbaImage::from_pixel(60, 40, image::Rgba([1, 2, 3, 255]));
+    ed.open(&ctx, img, "cap".into()).unwrap();
+    let st = ed.state_mut().unwrap();
+    st.set_tool(Tool::Arrow);
+    st.pointer_down(Point::new(5.0, 5.0), 1.0);
+    st.pointer_drag(Point::new(30.0, 20.0), 1.0);
+    st.pointer_up();
+    let export = ed.take_unsaved().unwrap();
+    // Write it the way the output worker does, then open the file again.
+    let dir = tempfile::tempdir().unwrap();
+    let contents = sc_format::Contents {
+        document: export.doc.clone(),
+        base: export.image.clone(),
+        base_png: export.base_png.clone(),
+        assets: export.assets.clone(),
+    };
+    let path = sc_format::save_new(dir.path(), &export.name, &contents, &contents.base).unwrap();
+    let back = sc_format::read(&path).unwrap();
+    ed.open_contents(&ctx, back, Some(path.clone()), None, "cap".into());
+    assert!(!ed.is_edited());
+    assert_eq!(ed.path(), Some(path.as_path()));
+    let st = ed.state_mut().unwrap();
+    assert_eq!(st.doc().objects, export.doc.objects);
+    // Still an editable object: select it and delete it, then undo.
+    st.set_tool(Tool::Select);
+    st.select(Some(export.doc.objects[0].id));
+    st.delete_selected();
+    assert_eq!(st.doc().objects, []);
+    st.undo();
+    assert_eq!(st.doc().objects.len(), 1);
 }
 
 /// Times the old approach (re-render every annotation over the whole canvas on each pointer

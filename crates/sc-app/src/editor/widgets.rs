@@ -25,6 +25,16 @@ pub enum Icon {
     Theme,
     Eye,
     EyeOff,
+    Folder,
+    Star,
+    StarFilled,
+    Clock,
+    Trash,
+    Tag,
+    Search,
+    Grid,
+    List,
+    Window,
 }
 
 fn poly(painter: &egui::Painter, pts: Vec<Pos2>, stroke: Stroke) {
@@ -82,7 +92,7 @@ pub fn paint_icon(painter: &egui::Painter, r: Rect, icon: Icon, color: Color32) 
             );
             poly(painter, vec![q(6.0, 3.0), q(3.0, 6.0), q(6.0, 9.0)], st);
         }
-        Icon::Library => {
+        Icon::Library | Icon::Grid => {
             for (x, y) in [(2.5, 2.5), (9.0, 2.5), (2.5, 9.0), (9.0, 9.0)] {
                 painter.rect_stroke(
                     Rect::from_min_size(p(x, y), vec2(4.5, 4.5) * s),
@@ -182,6 +192,101 @@ pub fn paint_icon(painter: &egui::Painter, r: Rect, icon: Icon, color: Color32) 
             if icon == Icon::EyeOff {
                 poly(painter, vec![p(3.0, 13.0), p(13.0, 3.0)], st);
             }
+        }
+        Icon::Folder => {
+            poly(
+                painter,
+                vec![
+                    p(1.5, 4.0),
+                    p(1.5, 13.0),
+                    p(14.5, 13.0),
+                    p(14.5, 5.5),
+                    p(7.5, 5.5),
+                    p(6.0, 3.5),
+                    p(1.5, 3.5),
+                    p(1.5, 4.0),
+                ],
+                st,
+            );
+        }
+        Icon::Star | Icon::StarFilled => {
+            let pts: Vec<Pos2> = (0..10)
+                .map(|i| {
+                    let a = std::f32::consts::PI
+                        * (-0.5 + f32::from(u8::try_from(i).unwrap_or(0)) / 5.0);
+                    let r = if i % 2 == 0 { 6.5 } else { 2.8 };
+                    p(8.0 + r * a.cos(), 8.5 + r * a.sin())
+                })
+                .collect();
+            if icon == Icon::StarFilled {
+                painter.add(Shape::Path(egui::epaint::PathShape::closed_line(
+                    pts.clone(),
+                    st,
+                )));
+                // A concave star: fill it as a fan of triangles around the centre.
+                let c = p(8.0, 8.5);
+                for i in 0..pts.len() {
+                    let j = (i + 1) % pts.len();
+                    painter.add(Shape::convex_polygon(
+                        vec![c, pts[i], pts[j]],
+                        color,
+                        Stroke::NONE,
+                    ));
+                }
+            } else {
+                painter.add(Shape::Path(egui::epaint::PathShape::closed_line(pts, st)));
+            }
+        }
+        Icon::Clock => {
+            painter.circle_stroke(p(8.0, 8.0), 6.0 * s, st);
+            poly(painter, vec![p(8.0, 4.5), p(8.0, 8.0), p(10.5, 9.5)], st);
+        }
+        Icon::Trash => {
+            poly(painter, vec![p(2.5, 4.0), p(13.5, 4.0)], st);
+            poly(
+                painter,
+                vec![p(6.0, 4.0), p(6.5, 2.0), p(9.5, 2.0), p(10.0, 4.0)],
+                st,
+            );
+            poly(
+                painter,
+                vec![p(4.0, 4.0), p(4.8, 14.0), p(11.2, 14.0), p(12.0, 4.0)],
+                st,
+            );
+        }
+        Icon::Tag => {
+            poly(
+                painter,
+                vec![
+                    p(2.0, 2.0),
+                    p(8.0, 2.0),
+                    p(14.0, 8.0),
+                    p(8.0, 14.0),
+                    p(2.0, 8.0),
+                    p(2.0, 2.0),
+                ],
+                st,
+            );
+            painter.circle_filled(p(5.0, 5.0), 1.0 * s, color);
+        }
+        Icon::Search => {
+            painter.circle_stroke(p(7.0, 7.0), 4.5 * s, st);
+            poly(painter, vec![p(10.5, 10.5), p(14.0, 14.0)], st);
+        }
+        Icon::List => {
+            for y in [4.0, 8.0, 12.0] {
+                painter.circle_filled(p(3.0, y), 0.9 * s, color);
+                poly(painter, vec![p(6.0, y), p(14.0, y)], st);
+            }
+        }
+        Icon::Window => {
+            painter.rect_stroke(
+                Rect::from_min_max(p(2.0, 3.0), p(14.0, 13.0)),
+                CornerRadius::same(2),
+                st,
+                StrokeKind::Middle,
+            );
+            poly(painter, vec![p(2.0, 6.0), p(14.0, 6.0)], st);
         }
     }
 }

@@ -32,10 +32,10 @@ sc-app ──┬──> sc-capture ──┐
 | --- | --- | --- |
 | `sc-core` | Document model: canvas, crop, annotation objects, styles, metadata; commands with undo/redo | `serde`, `serde_json`, `uuid`, `thiserror` |
 | `sc-render` | Rasterises a document: export, thumbnails, blur/pixelate, spotlight, magnify, effects | `tiny-skia`, `image` (PNG/JPEG/WebP/BMP), `ab_glyph`, `epaint_default_fonts` (bundled fallback font) |
-| `sc-format` | Reads and writes `.scln` archives; `.snagx` import (M5) | `zip`, `serde_json`, `sha2` |
-| `sc-library` | Library folder, SQLite index, watcher, search, tags, trash | `rusqlite` (bundled), `notify` |
+| `sc-format` | Reads and writes `.scln` archives atomically; `.snagx` import (M5) | `zip` (deflate only), `serde_json`, `sha2`, `image` (PNG, WebP thumbnail) |
+| `sc-library` | Library folder, SQLite index, watcher, search, tags, trash | `rusqlite` (bundled SQLite), `notify`, `jiff` |
 | `sc-capture` | `CaptureBackend` trait, Windows backend (monitors, windows, DPI, cursor), fake backend for tests | `xcap`, `windows-sys`, `image` |
-| `sc-app` | Tray, global hotkeys, overlay, editor and library UI, settings | `eframe`/`egui`, `global-hotkey`, `tray-icon`, `arboard`, `jiff`, `rfd`; `egui_kittest` for tests |
+| `sc-app` | Tray, global hotkeys, overlay, editor and library UI, settings | `eframe`/`egui`, `global-hotkey`, `tray-icon`, `arboard`, `jiff`, `rfd`; `egui_kittest` and `tempfile` for tests |
 
 ### Dependency rules
 
@@ -52,9 +52,12 @@ sc-app ──┬──> sc-capture ──┐
    highlights, the region rectangle, magnifier and toolbar.
 4. **Commit**: the selected pixels plus metadata (time, app, window title, monitor, DPI) become an
    `sc_core::Document` with the cursor as its own object.
-5. **Persist first**: `sc-format` writes the `.scln` into the library folder and `sc-library`
-   indexes it before the editor opens, so a crash never loses a capture.
+5. **Persist first**: on the output worker thread, the capture is copied to the clipboard,
+   `sc-format` writes the `.scln` into the library folder and `sc-library` indexes it; only
+   then does the editor open it, so a crash never loses a capture. (If the file cannot be
+   written the capture still opens, unsaved, with an error.)
 6. **Edit**: the editor mutates the document only through `sc_core::Command`s (undo/redo).
+   Ctrl+S, switching to another capture, and quitting save it back into the same `.scln`.
 7. **Export**: `sc-render` flattens to PNG/JPEG/WebP/BMP or to the clipboard.
 
 ## The `.scln` format
@@ -63,7 +66,7 @@ A ZIP archive (PNG entries stored, JSON deflated):
 
 ```
 manifest.json     formatVersion, appVersion, part list
-document.json     canvas size, crop, effects, objects in z-order
+document.json     document id, canvas size, crop, effects, objects in z-order
 metadata.json     capture time, source app, window title, URL, monitor, DPI
 base.png          original pixels, never modified
 flattened.png     current render, for other apps and quick preview
@@ -71,6 +74,11 @@ thumbnail.webp    320 px wide, for the library grid
 assets/<sha256>.png   cursor and any other bitmap object
 ```
 
+- `document.json` carries the document's `id`, a random UUID given when the capture is made and
+  kept through every save, tag change and move. A save that falls back to a new capture gives
+  the copy a fresh id. Files without an id (none outside tests) match no document, so they are
+  never replaced: a save of one becomes a new capture. The field is additive within format
+  version 1 (unknown fields are ignored), so the version stays 1.
 - `document.json` carries `formatVersion` (currently 1). Objects whose `type` this build does
   not know are kept verbatim and written back on save. `Document::validate()` runs on every
   save and load and rejects non-finite or negative geometry.
@@ -78,12 +86,81 @@ assets/<sha256>.png   cursor and any other bitmap object
 - Blur, spotlight and magnify store parameters and re-render from `base.png`.
 - `formatVersion` major bumps are rejected with a clear error; unknown fields within a major are
   ignored. Saves are atomic (temp file in the same folder, then rename).
+- `manifest.json` has its own `formatVersion` (archive layout, currently 1) besides
+  `document.json`'s; both are checked. Unknown entries are ignored.
+- `metadata.json` also holds the library's `tags` and `favorite`, so they live in the file and
+  survive an index rebuild. A tag or favourite change rewrites only `metadata.json`, copying
+  the other entries raw. Saving from the editor keeps the tags and favourite already in the
+  file, so library edits made while a capture is open are not overwritten.
+- `base.png` bytes are kept in memory with the document, so a save never re-encodes it.
+  `flattened.png` and `thumbnail.webp` (lossless, at most 320 px wide and 2048 px tall, keeping
+  the aspect ratio) are re-rendered on every save; readers treat them as caches and do not
+  require them (Copy and Export render the document when `flattened.png` is missing or
+  broken).
+- The SHA-256 of the stored `document.json` is the document's *version*. It changes with the
+  annotations but not with a tag or favourite change or a move. The editor remembers the
+  version it opened or last saved; a save into an existing file only replaces it when the file
+  holds the same document id (the one guarantee against overwriting another capture: the
+  output worker's path bookkeeping of moves and created files is best-effort, and a mistake
+  there can only make a duplicate) and still holds that version (or the one this app last wrote for the same open document), and
+  otherwise writes the edits as a new capture, so a late or retried save never replaces newer
+  edits. A save older (by export sequence) than one already written for the same open
+  document, into a file that still holds it, is skipped. A document whose file was deleted is
+  likewise saved once as a new capture, and its later saves go to that file.
+- Only assets referenced by Image objects are written, so a deleted object's bitmap goes with
+  it; while the document holds objects of unknown types (which may refer to assets this build
+  cannot see) every asset in the file is read and written back. Each is checked against its
+  SHA-256 name on write and read, and the same bitmap is stored once. Those unreferenced
+  assets are read last (after every part this build needs); one that is unreadable, over a
+  limit or does not match its hash is skipped with a warning, not fatal. A save into (or
+  beside) a file holding the same document id copies every such `assets/` entry it does not
+  write itself raw from that file (`ZipWriter::raw_copy_file`, never decompressed) and lists
+  it in the manifest, so skipped assets survive byte for byte. The identity check and the copy
+  use one open handle.
+- Reading never trusts the archive: at most 4096 entries; names with `..`, a root, a drive or a
+  backslash reject the file; JSON entries are read through a 32 MiB limit and images through
+  512 MiB whatever their headers say. A PNG's header is read before it is decoded: `base.png`
+  must match the canvas and `flattened.png` must fit within it (otherwise Copy and Export
+  render the document instead); anything but 8-bit RGBA, which is all the app writes, is
+  refused; and decoding may allocate only what the declared size needs plus 16 MiB (never more
+  than 2 GiB, at most 32768 px per side). The 16 MiB is the `png` crate's own budget from
+  construction, so an ICC profile that inflates large is dropped at 16 MiB.
 
 ## Library
 
 - Default folder `Documents\Screen Clone`; index at `%LOCALAPPDATA%\ScreenClone\library.db`.
-- Files are the source of truth; the index can always be rebuilt from them.
-- Trash is an app folder purged after 30 days.
+- Files are the source of truth; the index can always be rebuilt from them. Only `.scln` files
+  directly in the folder (and in `Trash`) are indexed; other files, subfolders, temp files and
+  unreadable captures are skipped.
+- On start-up a sync compares each file's size and modification time with the index and
+  re-reads only changed files; a `notify` watcher (300 ms debounce) keeps it current while the
+  app runs. The schema has a version (`PRAGMA user_version`) with append-only migrations; an
+  index from a newer build is dropped and rebuilt.
+- Search matches every word, case-insensitively (Unicode lower-casing in Rust, then `instr`,
+  so no wildcards), against the file name, window title, app, URL and tags.
+- Trash is the `Trash` subfolder. Moving a capture there records the time in the index and
+  sets the file's modification time to now (the move is undone if that fails); a capture is
+  purged at start-up only when both are over 30 days old, so a file dropped into the trash by
+  Explorer (keeping an old time) or a future modification time never purges early; a system
+  clock set weeks ahead does. Stamping the time is retried briefly in case a scanner holds the
+  file. Unreadable files in the trash have no recorded trash time, so they are never purged;
+  they are logged for the user to delete. Restoring never overwrites a newer capture with the
+  same name (it gets a `_2` suffix).
+- Index keys are case-insensitive on Windows, approximating NTFS: each BMP character is
+  upper-cased by its one-to-one mapping (so final sigma matches and the Kelvin sign is not
+  `k`), a `\\?\` prefix is ignored and `/` counts as a separator. Sort by name orders the
+  shown title (window title, else file name) after Unicode lower-casing, in Rust. Explicit refreshes (watcher, app) always re-read
+  the file and are serialised, so an older read never overwrites a newer one; only the
+  start-up sync skips files by size and modification time. Only at start-up, before that sync,
+  the app deletes our own stale temp files (`.<stem>.<pid>-<n>.<ext>.part`) and empty name
+  reservations older than a minute; later syncs (a watcher overflow) delete nothing. Watcher
+  batches are applied after 300 ms of quiet or 2 s at most, and more than
+  256 paths become a full sync.
+- Archives decompress at most 1 GiB in total; assets at most 32 MiB and thumbnails 16 MiB
+  each. Thumbnails larger than 320 × 2048 are refused before decoding.
+  Assets carried raw into a save (see the decisions log) are each at most 32 MiB and in
+  total at most 256 MiB compressed (comments and extra fields included); the rest are
+  dropped with a warning.
 
 ## UI
 
@@ -139,3 +216,27 @@ assets/<sha256>.png   cursor and any other bitmap object
 | 2026-12-19 | Editor canvas draws annotations with `sc-render` into a texture | The canvas matches the export pixel for pixel; one renderer to test |
 | 2026-12-19 | `ab_glyph` + glyph outlines filled by tiny-skia for text, not `cosmic-text` | Small and pure Rust, no new duplicate crates; no complex shaping needed yet |
 | 2026-12-19 | Closing the editor hides it to the tray; Quit is in the tray menu | The app must stay alive for the capture hotkey |
+| 2026-12-19 | Tags and favourites are stored in each `.scln`'s `metadata.json` | Files are the source of truth; a rebuilt index keeps them |
+| 2026-12-19 | The trash time is the file's modification time, set when it is trashed | Survives index rebuilds without another field in the file |
+| 2026-12-19 | The editor opens a capture only after its `.scln` is written (on the worker) | "Persist first" without blocking the UI thread; costs the save time on capture-to-editor latency |
+| 2026-12-19 | The library is a second egui viewport; changes go through the output worker | Keeps file writes off the UI thread and in order with editor saves |
+| 2026-12-19 | A save checks the file's `document.json` hash against the version it started from; a mismatch saves the edits as a new capture | File times are too coarse to tell two quick saves apart, and tag edits and moves rewrite the file without touching annotations |
+| 2026-12-19 | A capture that could not be written is kept as a failed save for Retry and quit | It has no edits, so the "unsaved edits" path would drop it |
+| 2026-12-19 | Index path keys upper-case each BMP character (schema v3), compared component-wise in safe Rust | Matches NTFS name rules closer than lower-casing; the volume's exact upcase table needs Win32 calls, kept out of `sc-library` |
+| 2026-12-19 | Stale leftovers are deleted only at start-up | A sync mid-session (watcher overflow) must never touch files a save may be using |
+| 2026-12-19 | An older save of a document arriving after a newer one was written is skipped, not saved as a new capture | The newer save is the user's latest state of the same document; a copy would bring back what they removed. The app already drops such failed saves once the newer one reports back |
+| 2026-12-19 | The worker's move map is not followed while a file exists at a move's old path, and is pruned when the worker puts a file there | Moves are keyed by path (library ops carry no document); a file at the old path is a different document whose saves must stay its own |
+| 2026-12-19 | Unwritten saves are never dropped for memory; above 512 MiB new captures are refused with an alert | Bounds memory while the library folder is unwritable without losing anything already captured |
+| 2026-12-19 | `.scln` PNGs must be 8-bit RGBA; `flattened.png` must fit the canvas | The app writes only RGBA8, so no conversion copy is needed and a crafted header cannot allocate beyond what the document's own size allows |
+| 2026-12-19 | Every document carries a UUID in `document.json`; a save replaces a file only when the ids match | Untouched same-size captures share a version hash, so version checks alone let a stale path (trash, then a new capture at the freed name) overwrite another capture. Path bookkeeping stays best-effort |
+| 2026-12-19 | No format version bump for the document id | Additive field within major 1; older builds of the same major ignore it |
+| 2026-12-19 | Skipped assets of unknown objects are carried with `raw_copy_file` from the same document's file; readable ones are still also kept in memory | Raw copy keeps over-limit or corrupt assets byte for byte; the in-memory copies cover a source file that has gone |
+| 2026-12-19 | PNG `max_alloc` is set to the 16 MiB slack before the header is read | `image` passes `max_alloc` to `png` only at construction, and iCCP is inflated while the header is read |
+| 2026-12-19 | The 512 MiB capture cap counts failed, waiting and in-flight saves and captures | Retry moved failed saves to an uncounted list, so Retry + capture could grow memory without limit |
+| 2026-12-19 | No single-instance guard yet | A named mutex needs Win32 FFI (`unsafe`) or a new crate, and a guard alone would break `--open`/`--capture` while the tray app runs (needs forwarding to the running instance). Remaining risk: within one process a stale path can no longer overwrite another capture, but across two processes a narrow race remains inside one save's read-to-rename window, and two processes saving the same document lose edits to the last writer. Since 2026-12-19 a save re-checks the file's length and modification time just before the rename, and (since round 6) its id and `document.json`/`metadata.json` hash, which narrows that window to the re-check and the rename; it is not a guarantee |
+| 2026-12-19 | Just before replacing a file, a save compares its length and modification time with those from before it was read; a change saves the edits as a new capture | Encoding takes seconds after the check, long enough for OneDrive restoring a version or another program to write the file. The new capture carries the same raw assets (see below) |
+| 2026-12-19 | Assets carried raw total at most 256 MiB compressed per save, each at most 32 MiB; the in-memory archive is reserved up front (superseded the 1 GiB cap) | They are copied into an in-memory archive; a doubling `Vec` would peak at twice the cap, and a crafted multi-GB orphan must not crash the save |
+| 2026-12-19 | The re-check before a replace also compares the document id and a hash of `document.json` + `metadata.json` (`sc_format::Fingerprint`), after the length and time; a file that cannot be read to tell is reported as such | Length and time can stay the same across a change (FAT32 2 s times, tools that restore mtimes). Both entries are small |
+| 2026-12-19 | Carried assets are chosen from the central directory (each counted with its comment and extra fields toward the caps); only those entries are opened, and one that cannot be opened, overruns the central directory or fails to copy is dropped (the save is encoded again without carried assets) rather than failing the save | One damaged entry must not make every save of a file fail; a raw copy of an entry claiming more data than the file holds would write a damaged entry |
+| 2026-12-19 | When the re-check declines a replace, the new capture carries assets from the archive just encoded (in memory), not from the changed file; carried bytes are also dropped if the open file was changed in place while they were copied, and then the fallback new capture lacks the unknown objects' assets (the original file is not replaced and keeps them) | Another program may have rewritten the file in place, and the open handle then reads its new bytes. Residual: a change during the copy that keeps length, time and fingerprint goes unnoticed; it can only affect assets of unknown objects. Rebuilding the carry from the changed file was declined (M3 review round 7): unknown object types exist only in future builds, and nothing is lost |
+| 2026-12-19 | When the output worker stops, saves waiting for a result become failed and captures in flight are reported lost; `snapshot` checks the worker is alive before freezing | Nothing would ever report on them, and a capture must be refused before the user frames it, not after |

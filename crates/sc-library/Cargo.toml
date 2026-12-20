@@ -1,5 +1,6 @@
 [package]
 name = "sc-library"
+description = "Screen Clone capture library: SQLite index, folder watcher, search, tags and trash"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -7,6 +8,17 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+image.workspace = true
+jiff.workspace = true
+notify.workspace = true
+rusqlite.workspace = true
+sc-core.workspace = true
+sc-format.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
 
 [lints]
 workspace = true
