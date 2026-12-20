@@ -235,19 +235,20 @@ impl PendingSaves {
     /// Why a capture is refused, when [`PendingSaves::is_full`].
     pub fn refusal(&self) -> Option<String> {
         self.is_full().then(|| {
-            let what = if self.failed.is_empty() {
-                "Captures and edits still being saved".to_owned()
+            let mib = self.unsaved_bytes() >> 20;
+            if self.failed.is_empty() {
+                format!(
+                    "Capture refused: captures and edits still being saved hold {mib} MiB of \
+                     memory. Wait for them to finish saving, then capture again."
+                )
             } else {
                 format!(
-                    "{} capture(s) or earlier edits that could not be saved",
+                    "Capture refused: {} capture(s) or earlier edits that could not be saved, \
+                     and any still being saved, hold {mib} MiB of memory. Make the library \
+                     folder writable and press Retry, then capture again.",
                     self.failed.len()
                 )
-            };
-            format!(
-                "Capture refused: {what} already hold {} MiB of memory. Make the library folder \
-                 writable and press Retry, then capture again.",
-                self.unsaved_bytes() >> 20
-            )
+            }
         })
     }
 
@@ -1769,6 +1770,74 @@ mod tests {
         assert!(!p.is_full());
         p.finished(&saved(&c, again[1].generation, again[1].seq));
         assert!(p.is_empty());
+    }
+
+    #[test]
+    fn saves_keep_assets_of_unknown_objects_this_build_skipped() {
+        use std::io::Read as _;
+        // A capture as a newer build left it: two objects of a type this build does not know,
+        // using an asset this build sees as corrupt and one over its size limit.
+        let dir = tempfile::tempdir().unwrap();
+        let w = worker(dir.path());
+        let opened = w.run(Job::Capture(capture_job())).opened.unwrap();
+        let path = opened.path.clone().unwrap();
+        let corrupt = sc_format::sha256_hex(b"what the newer build meant");
+        let big = vec![0_u8; 33 << 20];
+        let big_hash = sc_format::sha256_hex(&big);
+        edit_entry(&path, sc_format::DOCUMENT, |d| {
+            let objects = format!(
+                r#""objects": [{{"type": "sticker", "asset": "{corrupt}"}}, {{"type": "sticker", "asset": "{big_hash}"}}]"#
+            );
+            let json = String::from_utf8(d).unwrap();
+            assert!(json.contains(r#""objects": []"#), "{json}");
+            json.replace(r#""objects": []"#, &objects).into_bytes()
+        });
+        let names = [
+            format!("assets/{corrupt}.png"),
+            format!("assets/{big_hash}.png"),
+        ];
+        {
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&path)
+                .unwrap();
+            let mut z = zip::ZipWriter::new_append(file).unwrap();
+            let deflate = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            z.start_file(names[0].as_str(), deflate).unwrap();
+            z.write_all(b"corrupt").unwrap();
+            z.start_file(names[1].as_str(), deflate).unwrap();
+            z.write_all(&big).unwrap();
+            z.finish().unwrap();
+        }
+        let raw = |path: &Path| -> Vec<(u32, Vec<u8>)> {
+            let mut a = zip::ZipArchive::new(std::fs::File::open(path).unwrap()).unwrap();
+            names
+                .iter()
+                .map(|n| {
+                    let mut e = a.get_raw_by_raw_name(n.as_bytes()).unwrap();
+                    let mut out = Vec::new();
+                    e.read_to_end(&mut out).unwrap();
+                    (e.crc32(), out)
+                })
+                .collect()
+        };
+        let before = raw(&path);
+        let (contents, version) = sc_format::read_versioned(&path).unwrap();
+        assert_eq!(contents.document.unknown_objects.len(), 2);
+        let reopened = Opened {
+            contents,
+            path: Some(path.clone()),
+            version: Some(version),
+            name: "cap".into(),
+            save_failed: false,
+        };
+        let mut e = export_opened(&reopened, 2);
+        e.doc.objects.push(highlight(0.0));
+        let saved = w.run(Job::Save(e)).saved.unwrap();
+        assert_eq!(saved.path, path);
+        assert_eq!(raw(&path), before, "carried over byte for byte");
     }
 
     #[test]
