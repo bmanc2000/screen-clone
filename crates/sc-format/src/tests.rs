@@ -793,7 +793,7 @@ fn skipped_assets_of_unknown_objects_are_carried_byte_for_byte() {
 #[test]
 fn carried_assets_stop_at_the_size_cap() {
     // Two orphan assets of 100 stored bytes each, kept for an unknown object; a cap of 150
-    // carries the first and drops the second, from both the archive and its manifest.
+    // carries one and drops the other, from both the archive and its manifest.
     let first = (sha256_hex(b"first"), vec![1_u8; 100]);
     let second = (sha256_hex(b"second"), vec![2_u8; 100]);
     let bytes = rewrite(&archive(&contents()), |n, d| {
@@ -823,16 +823,182 @@ fn carried_assets_stop_at_the_size_cap() {
         from: open_existing(&path).unwrap(),
         document: c.document.id.unwrap(),
     };
-    let out = write_archive(Cursor::new(Vec::new()), &c, &c.base, Some(&mut carry), 150)
-        .unwrap()
-        .into_inner();
+    let out = write_archive(
+        Cursor::new(Vec::new()),
+        &c,
+        &c.base,
+        Some(&mut carry),
+        150,
+        |_, _| {},
+    )
+    .unwrap()
+    .into_inner();
     let names = entry_names(&out);
     let manifest: Manifest = serde_json::from_slice(&read_entry(&out, MANIFEST)).unwrap();
-    assert!(names.contains(&asset_name(&first.0)));
-    assert!(manifest.parts.contains(&asset_name(&first.0)));
-    assert!(!names.contains(&asset_name(&second.0)), "over the cap");
-    assert!(!manifest.parts.contains(&asset_name(&second.0)));
+    // Taken in name order.
+    let (kept, dropped) = if asset_name(&first.0) < asset_name(&second.0) {
+        (&first, &second)
+    } else {
+        (&second, &first)
+    };
+    assert!(names.contains(&asset_name(&kept.0)));
+    assert!(manifest.parts.contains(&asset_name(&kept.0)));
+    assert!(!names.contains(&asset_name(&dropped.0)), "over the cap");
+    assert!(!manifest.parts.contains(&asset_name(&dropped.0)));
     assert_eq!(read_from(Cursor::new(out)).unwrap().document, c.document);
+}
+
+/// `contents()` with an unknown object, as a newer build wrote it, plus `extra` entries
+/// (name, bytes), stored.
+fn with_unknown_object(extra: &[(String, Vec<u8>)]) -> Vec<u8> {
+    let bytes = rewrite(&archive(&contents()), |n, d| {
+        Some(if n == DOCUMENT {
+            let mut v: serde_json::Value = serde_json::from_slice(&d).unwrap();
+            let objects = v["objects"].as_array_mut().unwrap();
+            objects.push(serde_json::json!({"type": "sticker"}));
+            serde_json::to_vec(&v).unwrap()
+        } else {
+            d
+        })
+    });
+    let mut z = ZipWriter::new_append(Cursor::new(bytes)).unwrap();
+    let stored = SimpleFileOptions::default()
+        .compression_method(CompressionMethod::Stored)
+        .large_file(true);
+    for (name, data) in extra {
+        z.start_file(name.as_str(), stored).unwrap();
+        z.write_all(data).unwrap();
+    }
+    z.finish().unwrap().into_inner()
+}
+
+/// Breaks the local header of entry `name` (its signature), leaving the central directory.
+fn break_local_header(bytes: &mut [u8], name: &str) {
+    let offset = {
+        let mut a = ZipArchive::new(Cursor::new(&*bytes)).unwrap();
+        let i = a.index_for_name(name).unwrap();
+        a.by_index_raw(i).unwrap().header_start()
+    };
+    let at = usize::try_from(offset).unwrap();
+    assert_eq!(&bytes[at..at + 4], b"PK\x03\x04");
+    bytes[at] = b'X';
+}
+
+#[test]
+fn damaged_or_oversized_entries_are_not_carried_and_never_fail_the_save() {
+    // An asset to carry, one over the per-entry limit, one whose local header is broken, and
+    // a broken entry that is no asset at all: the save keeps the first and drops the others.
+    let keep = (asset_name(&sha256_hex(b"keep")), vec![1_u8; 100]);
+    let huge = (
+        asset_name(&sha256_hex(b"huge")),
+        vec![2_u8; usize::try_from(MAX_ASSET_BYTES).unwrap() + 1],
+    );
+    let broken = (asset_name(&sha256_hex(b"broken")), vec![3_u8; 100]);
+    let junk = ("junk.bin".to_owned(), vec![4_u8; 100]);
+    let mut bytes =
+        with_unknown_object(&[keep.clone(), huge.clone(), broken.clone(), junk.clone()]);
+    break_local_header(&mut bytes, &broken.0);
+    break_local_header(&mut bytes, &junk.0);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("cap.scln");
+    std::fs::write(&path, &bytes).unwrap();
+    let c = read(&path).unwrap();
+    let carry = Carry {
+        from: open_existing(&path).unwrap(),
+        document: c.document.id.unwrap(),
+    };
+    save_carrying(&path, &c, &c.base, Some(carry)).unwrap();
+    let names = entry_names(&std::fs::read(&path).unwrap());
+    assert!(names.contains(&keep.0));
+    for gone in [&huge.0, &broken.0, &junk.0] {
+        assert!(!names.contains(gone), "{gone}");
+    }
+    assert_eq!(read(&path).unwrap().document, c.document);
+}
+
+#[test]
+fn an_asset_claiming_more_data_than_its_file_holds_is_not_carried() {
+    // The asset's header is fine, but its central directory entry claims more data than the
+    // file holds: copied raw, it would leave a damaged entry in the save. It is dropped.
+    let asset = (asset_name(&sha256_hex(b"short")), vec![5_u8; 100]);
+    let mut bytes = with_unknown_object(std::slice::from_ref(&asset));
+    let central = bytes.windows(4).rposition(|w| w == b"PK\x01\x02").unwrap();
+    let name_at = central + 46;
+    assert_eq!(&bytes[name_at..name_at + asset.0.len()], asset.0.as_bytes());
+    bytes[central + 20..central + 24].copy_from_slice(&(1_u32 << 24).to_le_bytes());
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("cap.scln");
+    std::fs::write(&path, &bytes).unwrap();
+    let c = read(&path).unwrap();
+    let carry = Carry {
+        from: open_existing(&path).unwrap(),
+        document: c.document.id.unwrap(),
+    };
+    let new = save_new_carrying(dir.path(), "copy", &c, &c.base, Some(carry)).unwrap();
+    assert!(!entry_names(&std::fs::read(&new).unwrap()).contains(&asset.0));
+    assert_eq!(read(&new).unwrap().document, c.document);
+}
+
+#[test]
+fn assets_are_not_carried_from_a_file_changed_in_place_after_it_was_opened() {
+    // Another program rewrites the file in place (same handle) after it was opened: what the
+    // carry would copy is no longer what was read, so the save is written without it.
+    let asset = (asset_name(&sha256_hex(b"orphan")), vec![6_u8; 100]);
+    let bytes = with_unknown_object(std::slice::from_ref(&asset));
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("cap.scln");
+    std::fs::write(&path, &bytes).unwrap();
+    let c = read(&path).unwrap();
+    let carry = |path: &Path| Carry {
+        from: open_existing(path).unwrap(),
+        document: c.document.id.unwrap(),
+    };
+    let unchanged = save_new_carrying(dir.path(), "a", &c, &c.base, Some(carry(&path))).unwrap();
+    assert!(entry_names(&std::fs::read(&unchanged).unwrap()).contains(&asset.0));
+    let opened = carry(&path);
+    {
+        use std::io::Write as _;
+        let mut f = std::fs::File::options().write(true).open(&path).unwrap();
+        f.write_all(&vec![0_u8; bytes.len() / 2]).unwrap();
+    }
+    let new = save_new_carrying(dir.path(), "b", &c, &c.base, Some(opened)).unwrap();
+    assert!(!entry_names(&std::fs::read(&new).unwrap()).contains(&asset.0));
+    assert_eq!(read(&new).unwrap().document, c.document);
+}
+
+#[test]
+fn fingerprints_change_with_the_stored_document_or_metadata_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let c = contents();
+    let path = save_new(dir.path(), "cap", &c, &c.base).unwrap();
+    let before = fingerprint(&path).unwrap();
+    assert_eq!(before, open_existing(&path).unwrap().fingerprint);
+    assert_eq!(before.id, c.document.id);
+    // Rewritten with the same content: the same fingerprint.
+    std::fs::write(
+        &path,
+        rewrite(&std::fs::read(&path).unwrap(), |_, d| Some(d)),
+    )
+    .unwrap();
+    assert_eq!(fingerprint(&path).unwrap(), before);
+    // A change of the same length to the metadata (a tag) is seen.
+    std::fs::write(
+        &path,
+        rewrite(&std::fs::read(&path).unwrap(), |n, d| {
+            Some(if n == METADATA {
+                String::from_utf8(d)
+                    .unwrap()
+                    .replace("billing", "banking")
+                    .into_bytes()
+            } else {
+                d
+            })
+        }),
+    )
+    .unwrap();
+    let after = fingerprint(&path).unwrap();
+    assert_eq!(after.id, before.id);
+    assert_ne!(after, before);
 }
 
 /// The decompressed bytes of entry `name`.

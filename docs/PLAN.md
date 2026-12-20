@@ -428,6 +428,13 @@ Notes:
     stopped) is failed again for retry, and captures are then refused with "saving is
     unavailable"; the editor takes on the id a save was actually written under. Tests for each
     (`task test`: 279 passed, 6 skipped).
+  - Round 6: when the worker stops, waiting saves become failed and in-flight captures are
+    reported lost, and `snapshot` refuses captures once the worker is gone; carried assets are
+    chosen from the central directory and a damaged entry is dropped instead of failing the
+    save; the re-check before a replace also compares the id and a hash of `document.json` +
+    `metadata.json`, with separate wording when the file cannot be read; a declined replace
+    carries assets into the new capture from the encoded archive; carry caps are 32 MiB per
+    entry and 256 MiB in total, reserved up front (`task test`: 288 passed, 6 skipped).
   - Declined: rendering before the decision costs time on superseded retries only; a
     single-instance guard (see the decisions log in ARCHITECTURE.md for the cross-process
     limit that remains).

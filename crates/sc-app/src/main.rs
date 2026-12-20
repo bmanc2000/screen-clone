@@ -335,14 +335,19 @@ impl App {
     }
 
     /// Freezes the screen for a capture, unless unwritten saves already hold too much memory
-    /// (see [`output::PendingSaves::is_full`]): then the capture is refused and the editor
-    /// shows why, so nothing already captured is ever dropped.
+    /// (see [`output::PendingSaves::is_full`]) or the output worker has stopped: then the
+    /// capture is refused and the editor shows why, so nothing already captured is ever
+    /// dropped.
     fn snapshot(&mut self, ctx: &egui::Context) -> Option<Snapshot> {
+        if !self.saver.is_alive() {
+            tracing::error!("the output thread has stopped");
+            self.pending.saving_stopped();
+        }
         if let Some(why) = self.pending.refusal() {
             tracing::error!(
                 failed = self.pending.failed_count(),
                 bytes = self.pending.unsaved_bytes(),
-                "capture refused: too many unsaved captures in memory"
+                "capture refused: unsaved captures in memory, or saving unavailable"
             );
             self.editor.set_alert(Some(why.clone()));
             self.set_status(&why);
@@ -614,13 +619,8 @@ impl App {
                 for e in self.pending.retry() {
                     all_sent &= self.send_save(e);
                 }
-                self.editor.set_alert((!all_sent).then(|| {
-                    format!(
-                        "Saving is unavailable because the output thread stopped (see the log). \
-                         {} capture(s) or earlier edits could not be saved.",
-                        self.pending.failed_count()
-                    )
-                }));
+                self.editor
+                    .set_alert((!all_sent).then(|| self.pending.stopped_message()));
             }
             editor::Action::QuickExport => {
                 if let Some(e) = self.editor.export() {

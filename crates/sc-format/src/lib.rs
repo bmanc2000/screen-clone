@@ -61,6 +61,9 @@ const MAX_ASSET_BYTES: u64 = 32 << 20;
 pub const MAX_THUMBNAIL_BYTES: u64 = 16 << 20;
 /// Most bytes decompressed from one archive in total, across all entries.
 const MAX_TOTAL_BYTES: u64 = 1 << 30;
+/// Most compressed bytes of assets carried into one save (see [`Carry`]); each carried entry
+/// is also at most [`MAX_ASSET_BYTES`] compressed.
+const MAX_CARRY_BYTES: u64 = 256 << 20;
 /// Largest image accepted, per side, and the most memory a decoder may ever allocate.
 const MAX_IMAGE_SIDE: u32 = 32_768;
 const MAX_DECODE_ALLOC: u64 = 2 << 30;
@@ -113,6 +116,10 @@ pub enum FormatError {
     },
     #[error("asset {0} does not match its SHA-256 name")]
     BadAsset(String),
+    /// Copying an entry carried from an existing file failed (see [`Carry`]); the save is
+    /// written again without carried assets rather than failing.
+    #[error("carrying assets from the existing file failed: {0}")]
+    Carry(Box<FormatError>),
 }
 
 pub type Result<T, E = FormatError> = std::result::Result<T, E>;
@@ -277,9 +284,78 @@ fn json<T: Serialize>(name: &'static str, value: &T) -> Result<Vec<u8>> {
 /// (read once, from the open file), and the open archive, so that entries this build does not
 /// read can be carried into the save from the very file that was checked (see [`Carry`]).
 pub struct Existing {
-    archive: Archive<BufReader<File>>,
+    archive: Archive<Source>,
+    /// The open file (another handle to it) and its length and modification time when it was
+    /// read, to tell whether it was changed in place since; `None` for an archive in memory.
+    file: Option<(File, Option<(u64, std::time::SystemTime)>)>,
     /// The file's manifest, document and metadata, and its version.
     pub summary: Summary,
+    /// See [`fingerprint`]: compare with a fresh one to tell whether the file changed since.
+    pub fingerprint: Fingerprint,
+}
+
+/// Where an [`Existing`] archive is read from: its open file, or an archive this build just
+/// encoded from it (see [`Replaced::Declined`]).
+enum Source {
+    File(BufReader<File>),
+    Memory(Cursor<Vec<u8>>),
+}
+
+impl Read for Source {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::File(r) => r.read(buf),
+            Self::Memory(r) => r.read(buf),
+        }
+    }
+}
+
+impl Seek for Source {
+    fn seek(&mut self, pos: io::SeekFrom) -> io::Result<u64> {
+        match self {
+            Self::File(r) => r.seek(pos),
+            Self::Memory(r) => r.seek(pos),
+        }
+    }
+}
+
+/// A file's length and modification time, through an open handle.
+fn handle_stamp(file: &File) -> Option<(u64, std::time::SystemTime)> {
+    let m = file.metadata().ok()?;
+    Some((m.len(), m.modified().ok()?))
+}
+
+impl Existing {
+    fn new(archive: Archive<Source>, file: Option<File>) -> Result<Self> {
+        let file = file.map(|f| {
+            let stamp = handle_stamp(&f);
+            (f, stamp)
+        });
+        let mut archive = archive;
+        let summary = archive.summary()?;
+        let fingerprint = archive.fingerprint()?;
+        Ok(Self {
+            archive,
+            file,
+            summary,
+            fingerprint,
+        })
+    }
+
+    /// True while what this reads is still what was read when it was opened: the open file
+    /// was not changed in place since (its length, modification time and [`Fingerprint`]).
+    /// A file replaced by another one (a rename) stays unchanged here: the handle still reads
+    /// the file that was opened.
+    fn unchanged(&mut self) -> bool {
+        if let Some((file, stamp)) = &self.file
+            && (stamp.is_none() || handle_stamp(file) != *stamp)
+        {
+            return false;
+        }
+        self.archive
+            .fingerprint()
+            .is_ok_and(|f| f == self.fingerprint)
+    }
 }
 
 impl std::fmt::Debug for Existing {
@@ -295,9 +371,28 @@ impl std::fmt::Debug for Existing {
 /// # Errors
 /// As [`read_summary`].
 pub fn open_existing(path: &Path) -> Result<Existing> {
-    let mut archive = open(path)?;
-    let summary = archive.summary()?;
-    Ok(Existing { archive, summary })
+    let file = File::open(path).map_err(io_err(path))?;
+    let handle = file.try_clone().map_err(io_err(path))?;
+    let archive = Archive::new(Source::File(BufReader::new(file)))?;
+    Existing::new(archive, Some(handle))
+}
+
+/// What a file says about its document: the document id, and a hash of `document.json` and
+/// `metadata.json` (annotations, tags and the rest) exactly as stored. Both are small, so this
+/// is cheap to read again just before replacing a file, to tell whether another program
+/// changed it, even when its length and modification time stayed the same.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Fingerprint {
+    pub id: Option<DocumentId>,
+    hash: Vec<u8>,
+}
+
+/// Reads the [`Fingerprint`] of the `.scln` at `path`.
+///
+/// # Errors
+/// When the archive or those entries cannot be read.
+pub fn fingerprint(path: &Path) -> Result<Fingerprint> {
+    open(path)?.fingerprint()
 }
 
 /// Assets to carry into a save from an existing file of the same document: while the document
@@ -314,38 +409,58 @@ pub struct Carry {
 }
 
 impl Carry {
-    /// The `assets/` entry names to copy from `from`: none unless `doc` has unknown objects
-    /// and `from` holds the same document; never one in `written`. They are taken in archive
-    /// order while their compressed sizes add up to at most `cap`; the rest are dropped with a
-    /// warning, so a crafted file cannot grow the in-memory archive without limit.
+    /// The `assets/` entry names to copy from `from`, and their compressed size in total: none
+    /// unless `doc` has unknown objects and `from` holds the same document; never one in
+    /// `written`. Names come from the central directory, and only those entries are opened.
+    /// An entry that cannot be opened, claims more data than the file holds, or is over
+    /// [`MAX_ASSET_BYTES`] compressed is skipped;
+    /// the rest are taken in name order while they add up to at most `cap`. Everything skipped
+    /// is logged, so a damaged or crafted file can neither fail the save nor grow it without
+    /// limit.
     fn names(
         &mut self,
         doc: &Document,
         written: &[(String, &Arc<[u8]>)],
         cap: u64,
-    ) -> Result<Vec<String>> {
+    ) -> (Vec<String>, u64) {
         if doc.unknown_objects.is_empty() {
-            return Ok(Vec::new());
+            return (Vec::new(), 0);
         }
         if self.from.summary.document.id != Some(self.document) {
             tracing::warn!("not carrying assets from a file that holds another document");
-            return Ok(Vec::new());
+            return (Vec::new(), 0);
         }
         let zip = &mut self.from.archive.zip;
-        let mut names: Vec<String> = Vec::new();
+        let mut candidates: Vec<String> = zip
+            .file_names()
+            .filter_map(|n| n.ok().map(std::borrow::Cow::into_owned))
+            .filter(|n| asset_hash(n).is_some() && !written.iter().any(|(w, _)| w == n))
+            .collect();
+        candidates.sort_unstable();
+        candidates.dedup();
+        // Entry data ends where the central directory starts; one claiming more would be
+        // copied short, leaving a damaged entry in the save.
+        let dir_start = zip.central_directory_start();
+        let mut names = Vec::new();
         let (mut total, mut dropped, mut dropped_bytes) = (0_u64, 0_usize, 0_u64);
-        for i in 0..zip.len() {
-            let entry = zip.by_index_raw(i)?;
-            // Names were checked when the archive was opened.
-            let name = entry.name()?.into_owned();
-            if asset_hash(&name).is_none()
-                || written.iter().any(|(w, _)| *w == name)
-                || names.contains(&name)
-            {
-                continue;
-            }
-            let size = entry.compressed_size();
-            if total.saturating_add(size) > cap {
+        for name in candidates {
+            let size = match zip.index_for_name(&name).map(|i| zip.by_index_raw(i)) {
+                Some(Ok(entry)) => {
+                    let size = entry.compressed_size();
+                    let end = entry.data_start().and_then(|s| s.checked_add(size));
+                    if end.is_none_or(|end| end > dir_start) {
+                        tracing::warn!(name, "not carrying an asset whose data overruns its file");
+                        continue;
+                    }
+                    size
+                }
+                Some(Err(e)) => {
+                    tracing::warn!(name, error = %e, "not carrying an unreadable asset");
+                    continue;
+                }
+                None => continue,
+            };
+            if size > MAX_ASSET_BYTES || total.saturating_add(size) > cap {
                 dropped += 1;
                 dropped_bytes = dropped_bytes.saturating_add(size);
                 continue;
@@ -358,11 +473,10 @@ impl Carry {
                 dropped,
                 bytes = dropped_bytes,
                 cap,
-                "not carrying assets beyond the size cap"
+                "not carrying assets beyond the size caps"
             );
         }
-        names.sort_unstable();
-        Ok(names)
+        (names, total)
     }
 }
 
@@ -373,17 +487,20 @@ impl Carry {
 /// When the document is invalid, does not match the base image, refers to a missing asset, or
 /// writing fails.
 pub fn write_to<W: Write + Seek>(w: W, contents: &Contents, flattened: &RgbaImage) -> Result<W> {
-    write_archive(w, contents, flattened, None, MAX_TOTAL_BYTES)
+    write_archive(w, contents, flattened, None, MAX_CARRY_BYTES, |_, _| {})
 }
 
 /// [`write_to`], carrying assets from an existing file of the same document (see [`Carry`]),
-/// at most `carry_cap` compressed bytes of them.
+/// at most `carry_cap` compressed bytes of them. `reserve` is given the archive's estimated
+/// size before anything is written to `w`. A failure while copying carried entries is a
+/// [`FormatError::Carry`].
 fn write_archive<W: Write + Seek>(
-    w: W,
+    mut w: W,
     contents: &Contents,
     flattened: &RgbaImage,
     mut carry: Option<&mut Carry>,
     carry_cap: u64,
+    reserve: impl FnOnce(&mut W, usize),
 ) -> Result<W> {
     let doc = &contents.document;
     let doc_json = doc.to_json()?;
@@ -412,9 +529,9 @@ fn write_archive<W: Write + Seek>(
         }
         assets.push((asset_name(hash), bytes));
     }
-    let carried = match carry.as_deref_mut() {
-        Some(c) => c.names(doc, &assets, carry_cap)?,
-        None => Vec::new(),
+    let (carried, carried_bytes) = match carry.as_deref_mut() {
+        Some(c) => c.names(doc, &assets, carry_cap),
+        None => (Vec::new(), 0),
     };
     let entry_count = 6 + assets.len() + carried.len();
     if entry_count > MAX_ENTRIES {
@@ -445,15 +562,24 @@ fn write_archive<W: Write + Seek>(
     let stored = SimpleFileOptions::default()
         .compression_method(CompressionMethod::Stored)
         .large_file(true);
-    let mut zip = ZipWriter::new(w);
+    let manifest_json = json(MANIFEST, &manifest)?;
+    let metadata_json = json(METADATA, &doc.metadata)?;
     let entries: [(&str, &[u8], SimpleFileOptions); 6] = [
-        (MANIFEST, &json(MANIFEST, &manifest)?, deflated),
+        (MANIFEST, &manifest_json, deflated),
         (DOCUMENT, doc_json.as_bytes(), deflated),
-        (METADATA, &json(METADATA, &doc.metadata)?, deflated),
+        (METADATA, &metadata_json, deflated),
         (BASE, &contents.base_png, stored),
         (FLATTENED, &flattened_png, stored),
         (THUMBNAIL, &thumb, stored),
     ];
+    // Reserved up front, so an in-memory archive is not grown by doubling: stored entries and
+    // carried ones at their size, JSON uncompressed (an upper bound), plus headers per entry.
+    let estimate = entries.iter().map(|(_, b, _)| b.len()).sum::<usize>()
+        + assets.iter().map(|(_, b)| b.len()).sum::<usize>()
+        + usize::try_from(carried_bytes).unwrap_or(usize::MAX)
+        + entry_count * 256;
+    reserve(&mut w, estimate);
+    let mut zip = ZipWriter::new(w);
     for (name, bytes, options) in entries {
         zip.start_file(name, options)?;
         zip.write_all(bytes).map_err(zip::result::ZipError::Io)?;
@@ -462,20 +588,53 @@ fn write_archive<W: Write + Seek>(
         zip.start_file(name, stored)?;
         zip.write_all(bytes).map_err(zip::result::ZipError::Io)?;
     }
-    if let Some(c) = carry
-        && !carried.is_empty()
-    {
-        let mut left: std::collections::BTreeSet<&str> =
-            carried.iter().map(String::as_str).collect();
+    if let Some(c) = carry {
         let source = &mut c.from.archive.zip;
-        for i in 0..source.len() {
-            let entry = source.by_index_raw(i)?;
-            if left.remove(entry.name()?.as_ref()) {
-                zip.raw_copy_file(entry)?;
-            }
+        for name in &carried {
+            let copied = source
+                .index_for_name(name)
+                .ok_or(zip::result::ZipError::FileNotFound)
+                .and_then(|i| zip.raw_copy_file(source.by_index_raw(i)?));
+            copied.map_err(|e| FormatError::Carry(Box::new(e.into())))?;
         }
     }
     Ok(zip.finish()?)
+}
+
+/// Encodes the archive for a save into memory, carrying assets from `carry` (see [`Carry`]).
+/// If copying them fails (a damaged file), it is encoded again without any, with a warning:
+/// the save matters more than assets this build cannot use.
+fn encode_carrying(
+    contents: &Contents,
+    flattened: &RgbaImage,
+    carry: Option<&mut Carry>,
+) -> Result<Vec<u8>> {
+    let reserve = |c: &mut Cursor<Vec<u8>>, n: usize| c.get_mut().reserve(n);
+    let encode = |carry: Option<&mut Carry>| {
+        write_archive(
+            Cursor::new(Vec::new()),
+            contents,
+            flattened,
+            carry,
+            MAX_CARRY_BYTES,
+            reserve,
+        )
+        .map(Cursor::into_inner)
+    };
+    let mut carry = carry;
+    match encode(carry.as_deref_mut()) {
+        Err(FormatError::Carry(e)) => {
+            tracing::warn!(error = %e, "saving without carried assets");
+            encode(None)
+        }
+        // Copied raw, carried entries are not checked: if the file was changed in place while
+        // they were copied, they may be anything, so they are dropped.
+        Ok(_) if carry.is_some_and(|c| !c.from.unchanged()) => {
+            tracing::warn!("the file changed while its assets were carried; saving without them");
+            encode(None)
+        }
+        r => r,
+    }
 }
 
 /// Saves `contents` to `path`, atomically replacing any existing file.
@@ -497,13 +656,23 @@ pub fn save_carrying(
     flattened: &RgbaImage,
     carry: Option<Carry>,
 ) -> Result<()> {
-    save_carrying_if(path, contents, flattened, carry, || true).map(|_| ())
+    save_carrying_if(path, contents, flattened, carry, || true).map(drop)
+}
+
+/// What [`save_carrying_if`] did.
+#[derive(Debug)]
+pub enum Replaced {
+    /// `path` was replaced.
+    Yes,
+    /// Nothing was written. The carry is handed back, to save elsewhere with it: it now reads
+    /// from the archive just encoded (in memory), which holds the carried entries as they were
+    /// when the file was read, since the file itself has changed meanwhile.
+    Declined(Option<Box<Carry>>),
 }
 
 /// [`save_carrying`], but only if `unchanged` (called after the archive is encoded, just
-/// before `path` is replaced) returns true; otherwise nothing is written and the result is
-/// `Ok(false)`. Lets a caller re-check that the file it read before the (slow) encoding was
-/// not changed meanwhile.
+/// before `path` is replaced) returns true; otherwise nothing is written. Lets a caller
+/// re-check that the file it read before the (slow) encoding was not changed meanwhile.
 ///
 /// # Errors
 /// See [`save`].
@@ -513,21 +682,30 @@ pub fn save_carrying_if(
     flattened: &RgbaImage,
     mut carry: Option<Carry>,
     unchanged: impl FnOnce() -> bool,
-) -> Result<bool> {
-    let bytes = write_archive(
-        Cursor::new(Vec::new()),
-        contents,
-        flattened,
-        carry.as_mut(),
-        MAX_TOTAL_BYTES,
-    )?
-    .into_inner();
-    drop(carry);
+) -> Result<Replaced> {
+    let bytes = encode_carrying(contents, flattened, carry.as_mut())?;
     if !unchanged() {
-        return Ok(false);
+        let back = match carry {
+            Some(c) if !contents.document.unknown_objects.is_empty() => {
+                let document = c.document;
+                drop(c);
+                let memory = Archive::new(Source::Memory(Cursor::new(bytes)))
+                    .and_then(|a| Existing::new(a, None));
+                match memory {
+                    Ok(from) => Some(Box::new(Carry { from, document })),
+                    Err(e) => {
+                        tracing::warn!(error = %e, "cannot carry assets from the encoded save");
+                        None
+                    }
+                }
+            }
+            _ => None,
+        };
+        return Ok(Replaced::Declined(back));
     }
+    drop(carry);
     atomic::write_replace(path, |w| w.write_all(&bytes)).map_err(io_err(path))?;
-    Ok(true)
+    Ok(Replaced::Yes)
 }
 
 /// Saves `contents` as a new file `dir/stem.scln` (or `stem_2.scln`… if taken) and returns its
@@ -555,14 +733,7 @@ pub fn save_new_carrying(
     flattened: &RgbaImage,
     mut carry: Option<Carry>,
 ) -> Result<PathBuf> {
-    let bytes = write_archive(
-        Cursor::new(Vec::new()),
-        contents,
-        flattened,
-        carry.as_mut(),
-        MAX_TOTAL_BYTES,
-    )?
-    .into_inner();
+    let bytes = encode_carrying(contents, flattened, carry.as_mut())?;
     drop(carry);
     atomic::write_new(dir, stem, EXTENSION, |w| w.write_all(&bytes)).map_err(io_err(dir))
 }
@@ -673,6 +844,32 @@ impl<R: Read + Seek> Archive<R> {
             manifest,
             document,
             version,
+        })
+    }
+
+    /// See [`Fingerprint`].
+    fn fingerprint(&mut self) -> Result<Fingerprint> {
+        #[derive(Deserialize)]
+        struct IdOnly {
+            #[serde(default)]
+            id: Option<DocumentId>,
+        }
+        let doc = self.require(DOCUMENT, MAX_JSON_BYTES)?;
+        let meta = self.require(METADATA, MAX_JSON_BYTES)?;
+        let id = serde_json::from_slice::<IdOnly>(&doc)
+            .map_err(|source| FormatError::Json {
+                name: DOCUMENT,
+                source,
+            })?
+            .id;
+        let mut h = Sha256::new();
+        for part in [&doc, &meta] {
+            h.update((part.len() as u64).to_le_bytes());
+            h.update(part);
+        }
+        Ok(Fingerprint {
+            id,
+            hash: h.finalize().to_vec(),
         })
     }
 

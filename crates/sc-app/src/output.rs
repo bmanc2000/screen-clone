@@ -3,7 +3,8 @@
 //! so jobs never race for the clipboard or a file.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Sender, channel};
@@ -193,6 +194,9 @@ pub struct PendingSaves {
     limit: u64,
     /// The output worker has stopped: nothing sent will report back, and nothing can be saved.
     stopped: bool,
+    /// Captures that were on their way to the worker when it stopped ([`CaptureJob::id`]):
+    /// their pixels went with the job, so they are lost unless a result still arrives.
+    lost_captures: HashSet<u64>,
 }
 
 impl Default for PendingSaves {
@@ -216,6 +220,7 @@ impl PendingSaves {
             capturing: HashMap::new(),
             limit,
             stopped: false,
+            lost_captures: HashSet::new(),
         }
     }
 
@@ -241,11 +246,7 @@ impl PendingSaves {
     /// unavailable ([`PendingSaves::saving_stopped`]), since a capture could not be saved.
     pub fn refusal(&self) -> Option<String> {
         if self.stopped {
-            return Some(format!(
-                "Capture refused: saving is unavailable because the output thread stopped (see \
-                 the log). {} capture(s) or earlier edits could not be saved.",
-                self.failed.len()
-            ));
+            return Some(format!("Capture refused. {}", self.stopped_message()));
         }
         self.is_full().then(|| {
             let mib = self.unsaved_bytes() >> 20;
@@ -263,6 +264,24 @@ impl PendingSaves {
                 )
             }
         })
+    }
+
+    /// Why nothing can be saved once the worker has stopped: what could not be saved (still
+    /// in memory, but unsaveable until the app restarts) and what was lost.
+    pub fn stopped_message(&self) -> String {
+        let mut why = format!(
+            "Saving is unavailable because the output thread stopped (see the log). {} \
+             capture(s) or earlier edits could not be saved.",
+            self.failed.len()
+        );
+        if !self.lost_captures.is_empty() {
+            let _ = write!(
+                why,
+                " {} capture(s) still being saved were lost.",
+                self.lost_captures.len()
+            );
+        }
+        why
     }
 
     /// Remembers a capture sent to the worker, holding `bytes`, until its [`Done`] arrives.
@@ -293,6 +312,7 @@ impl PendingSaves {
     pub fn finished(&mut self, done: &Done) -> bool {
         if let Some(id) = done.capture {
             self.capturing.remove(&id);
+            self.lost_captures.remove(&id);
         }
         if let Some(seq) = done.superseded_save {
             self.waiting.retain(|e| e.seq != seq);
@@ -348,9 +368,25 @@ impl PendingSaves {
         }
     }
 
-    /// The output worker has stopped; see [`PendingSaves::refusal`].
+    /// The output worker has stopped; see [`PendingSaves::refusal`]. Saves waiting for a
+    /// result will never get one: they are failed (kept in memory, counted in the message).
+    /// Captures in flight went with their jobs and are counted as lost.
     pub fn saving_stopped(&mut self) {
         self.stopped = true;
+        let mut waiting = std::mem::take(&mut self.waiting);
+        waiting.sort_by_key(|e| e.seq);
+        for export in waiting {
+            // As in `finished`: a newer failed save of the same document holds these edits.
+            let newer = self
+                .failed
+                .iter()
+                .any(|e| e.generation == export.generation && e.seq > export.seq);
+            if !newer {
+                self.track_failed(export);
+            }
+        }
+        self.lost_captures
+            .extend(self.capturing.drain().map(|(id, _)| id));
     }
 
     /// A tracked document's path moved (to or from the trash).
@@ -452,6 +488,11 @@ pub fn spawn_saver(worker: Worker, on_done: impl Fn(Done) + Send + 'static) -> S
 }
 
 impl Saver {
+    /// False once the worker thread has ended (it panicked, or [`Saver::finish`] ran).
+    pub fn is_alive(&self) -> bool {
+        self.handle.as_ref().is_some_and(|h| !h.is_finished())
+    }
+
     /// Queues `job`. False when the worker has stopped.
     pub fn send(&self, job: Job) -> bool {
         self.handle.is_some() && self.tx.send(job).is_ok()
@@ -762,11 +803,13 @@ impl Worker {
     /// one is written ([`PendingSaves::finished`]); this covers one sent before that was known
     /// (Retry pressed while the newer save was queued).
     ///
-    /// Encoding takes a while after the file was checked, so just before replacing it the
-    /// file's length and modification time are compared with those from before it was read;
-    /// if another program changed it meanwhile, the edits are saved as a new capture instead
-    /// (without assets carried from that file, which keeps them). Also returns the document id
-    /// written.
+    /// Encoding takes a while after the file was checked, so just before replacing it the file
+    /// is checked again: its length and modification time against those from before it was
+    /// read (cheap), then its document id and the hash of its `document.json` and
+    /// `metadata.json` against what was read (see [`sc_format::Fingerprint`]), which catches a
+    /// change that kept both. If it changed meanwhile, or cannot be read to tell, the edits
+    /// are saved as a new capture instead, carrying the same assets. Also returns the document
+    /// id written.
     fn save_document(&self, export: &Export) -> Result<Option<SaveResult>> {
         // Rendered first, so the file is read as shortly as possible before it is replaced.
         let flat = flatten(export, &self.fonts)?;
@@ -794,6 +837,7 @@ impl Worker {
         if matches!(decision, Decision::Skip) {
             return Ok(None);
         }
+        let read_fingerprint = existing.as_ref().map(|f| f.fingerprint.clone());
         // Assets come along only from a file of the same document.
         let mut carry = existing
             .filter(|f| contents.document.same_identity(&f.summary.document))
@@ -807,6 +851,7 @@ impl Worker {
                 m.tags.clone_from(&c.from.summary.document.metadata.tags);
                 m.favorite = c.from.summary.document.metadata.favorite;
             }
+            let why = std::cell::Cell::new(CHANGED);
             let unchanged = || {
                 #[cfg(test)]
                 {
@@ -814,15 +859,18 @@ impl Worker {
                         hook(&path);
                     }
                 }
-                stamp.is_some() && file_stamp(&path) == stamp
+                unchanged_since_read(&path, stamp, read_fingerprint.as_ref(), &why)
             };
-            if sc_format::save_carrying_if(&path, &contents, &flat, carry.take(), unchanged)
+            match sc_format::save_carrying_if(&path, &contents, &flat, carry.take(), unchanged)
                 .with_context(|| format!("saving {}", path.display()))?
             {
-                replaced = Some(path);
-            } else {
-                decision = Decision::New("was changed elsewhere");
-                contents.document.metadata.clone_from(&export.doc.metadata);
+                sc_format::Replaced::Yes => replaced = Some(path),
+                sc_format::Replaced::Declined(back) => {
+                    // The new capture keeps the assets the file had for unknown objects.
+                    carry = back.map(|c| *c);
+                    decision = Decision::New(why.get());
+                    contents.document.metadata.clone_from(&export.doc.metadata);
+                }
             }
         }
         let path = if let Some(path) = replaced {
@@ -883,7 +931,7 @@ impl Worker {
         if export.version.as_deref() == Some(current.version.as_str()) || holds_written(false) {
             Decision::Replace
         } else {
-            Decision::New("was changed elsewhere")
+            Decision::New(CHANGED)
         }
     }
 
@@ -966,6 +1014,39 @@ impl Worker {
 /// What [`Worker::save_document`] wrote: the path, the annotations version, a message when it
 /// was saved as a new capture, and the document id written.
 type SaveResult = (PathBuf, String, Option<String>, Option<DocumentId>);
+
+/// Why a save went to a new capture: the file changed after it was read
+/// ([`Worker::save_document`]).
+const CHANGED: &str = "was changed elsewhere";
+/// Why a save went to a new capture: the file could not be read again to tell whether it
+/// changed.
+const UNCHECKABLE: &str = "could not be read to check it was unchanged";
+
+/// Whether the file at `path` is still the one read before a save was encoded: first its
+/// [`FileStamp`] (cheap), then its [`sc_format::Fingerprint`]. When it cannot be read to tell,
+/// `why` is set to [`UNCHECKABLE`].
+fn unchanged_since_read(
+    path: &Path,
+    stamp: Option<FileStamp>,
+    fingerprint: Option<&sc_format::Fingerprint>,
+    why: &std::cell::Cell<&'static str>,
+) -> bool {
+    let (Some(before), Some(now)) = (stamp, file_stamp(path)) else {
+        why.set(UNCHECKABLE);
+        return false;
+    };
+    if before != now {
+        return false;
+    }
+    match sc_format::fingerprint(path) {
+        Ok(f) => fingerprint == Some(&f),
+        Err(e) => {
+            tracing::warn!(path = %path.display(), error = %e, "cannot re-check the file before replacing it");
+            why.set(UNCHECKABLE);
+            false
+        }
+    }
+}
 
 /// A file's length and modification time, to tell whether it changed.
 type FileStamp = (u64, std::time::SystemTime);
@@ -1335,6 +1416,157 @@ mod tests {
         assert_eq!(w.run(Job::Save(again)).saved.unwrap().path, saved.path);
     }
 
+    /// Saves an edit of a fresh capture while `hook` changes its file just before the replace.
+    /// The capture's entries are all stored, so a same-length edit keeps the file's length.
+    /// Returns the result, the capture's path and its bytes after `hook` ran.
+    fn save_while(hook: fn(&Path)) -> (Done, PathBuf, Option<Vec<u8>>) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut w = worker(dir.path());
+        let opened = w.run(Job::Capture(capture_job())).opened.unwrap();
+        let path = opened.path.clone().unwrap();
+        let stored = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        edit_entry_as(&path, sc_format::METADATA, stored, |d| d);
+        let mut edited = export_opened(&opened, 2);
+        edited.doc.objects.push(highlight(0.0));
+        w.before_replace = Some(hook);
+        let done = w.run(Job::Save(edited));
+        let after = std::fs::read(&path).ok();
+        if let Some(saved) = &done.saved {
+            assert_ne!(saved.path, path, "saved as a new capture");
+            assert!(saved.path.exists());
+        }
+        // The temp folder goes with `dir`; the results are all in memory.
+        (done, path, after)
+    }
+
+    /// Sets `path`'s modification time.
+    fn set_modified(path: &Path, t: std::time::SystemTime) {
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(t)
+            .unwrap();
+    }
+
+    #[test]
+    fn a_change_that_keeps_the_files_length_and_time_is_not_replaced() {
+        // Another program changes the metadata in place (same length), then restores the
+        // modification time (a sync tool, or a 2-second FAT32 timestamp).
+        let (done, _, after) = save_while(|p| {
+            let before = std::fs::metadata(p).unwrap();
+            let stored = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            edit_entry_as(p, sc_format::METADATA, stored, |d| {
+                let json = String::from_utf8(d).unwrap();
+                assert!(json.contains("Notepad"), "{json}");
+                json.replace("Notepad", "Wordpad").into_bytes()
+            });
+            set_modified(p, before.modified().unwrap());
+            assert_eq!(
+                file_stamp(p),
+                Some((before.len(), before.modified().unwrap()))
+            );
+        });
+        assert!(
+            done.message.contains("changed elsewhere"),
+            "{}",
+            done.message
+        );
+        assert!(done.saved.is_some());
+        let after = after.unwrap();
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(tmp.path(), &after).unwrap();
+        let kept = sc_format::read_summary(tmp.path()).unwrap();
+        assert_eq!(
+            kept.document.metadata.app_name, "Wordpad",
+            "the other change is kept"
+        );
+    }
+
+    #[test]
+    fn a_file_whose_time_alone_changed_is_not_replaced() {
+        let (done, _, _) = save_while(|p| {
+            let t = std::fs::metadata(p).unwrap().modified().unwrap();
+            set_modified(p, t + Duration::from_secs(2));
+        });
+        assert!(
+            done.message.contains("changed elsewhere"),
+            "{}",
+            done.message
+        );
+        assert!(done.saved.is_some());
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_checked_again_is_not_replaced_and_says_why() {
+        let (done, _, after) = save_while(|p| std::fs::remove_file(p).unwrap());
+        assert!(
+            done.message
+                .contains("could not be read to check it was unchanged"),
+            "{}",
+            done.message
+        );
+        assert!(done.saved.is_some());
+        assert!(after.is_none(), "nothing recreated at the old path");
+    }
+
+    #[test]
+    fn a_stopped_worker_fails_waiting_saves_and_counts_lost_captures() {
+        let c = Contents::new(Document::new(Size::new(1, 1)), RgbaImage::new(1, 1)).unwrap();
+        let mut p = PendingSaves::default();
+        // Two saves of one document and one of another wait for results; a capture is in
+        // flight. The worker dies: no result will ever come.
+        p.track(Export {
+            seq: 1,
+            ..export_of(&c, None, 7)
+        });
+        p.track(Export {
+            seq: 2,
+            ..export_of(&c, None, 7)
+        });
+        p.track(export_of(&c, None, 8));
+        p.track_capture(5, 1000);
+        p.saving_stopped();
+        assert_eq!(p.failed_count(), 2, "the newest save of each document");
+        let again = p.retry();
+        assert_eq!(
+            again.iter().map(|e| e.seq).collect::<Vec<_>>(),
+            [2, 8],
+            "offered again, not waiting forever"
+        );
+        for e in &again {
+            p.unsent(e.seq);
+        }
+        let why = p.refusal().unwrap();
+        assert!(why.contains("2 capture(s) or earlier edits"), "{why}");
+        assert!(
+            why.contains("1 capture(s) still being saved were lost"),
+            "{why}"
+        );
+        assert!(!p.is_empty(), "the failed saves are still kept");
+        // The capture's result was already on its way after all: it is not lost.
+        p.finished(&Done {
+            capture: Some(5),
+            ..Done::default()
+        });
+        let why = p.refusal().unwrap();
+        assert!(!why.contains("were lost"), "{why}");
+
+        // A worker that panics is seen as stopped before anything else is sent.
+        let dir = tempfile::tempdir().unwrap();
+        let saver = spawn_saver(worker(dir.path()), |_| panic!("worker crashed (test)"));
+        assert!(saver.is_alive());
+        let file = dir.path().join("none.scln");
+        assert!(saver.send(Job::Library(LibraryOp::Favorite(file, true))));
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while saver.is_alive() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!saver.is_alive());
+    }
+
     #[test]
     fn a_save_that_cannot_be_sent_is_failed_again_and_captures_say_why() {
         let c = Contents::new(Document::new(Size::new(1, 1)), RgbaImage::new(1, 1)).unwrap();
@@ -1348,7 +1580,7 @@ mod tests {
         p.unsent(again[0].seq);
         assert_eq!(p.failed_count(), 1, "kept for retry, not waiting forever");
         let why = p.refusal().unwrap();
-        assert!(why.contains("saving is unavailable"), "{why}");
+        assert!(why.contains("Saving is unavailable"), "{why}");
         // A stopped saver refuses every send.
         let mut saver = spawn_saver(Worker::new(FontBook::bundled(), false, None, None), drop);
         assert!(saver.finish(Duration::from_secs(10)));
@@ -1722,6 +1954,16 @@ mod tests {
 
     /// Rewrites entry `name` of the `.scln` at `path` with `edit`.
     fn edit_entry(path: &Path, name: &str, edit: impl Fn(Vec<u8>) -> Vec<u8>) {
+        edit_entry_as(path, name, zip::write::SimpleFileOptions::default(), edit);
+    }
+
+    /// [`edit_entry`], writing every entry with `options`.
+    fn edit_entry_as(
+        path: &Path,
+        name: &str,
+        options: zip::write::SimpleFileOptions,
+        edit: impl Fn(Vec<u8>) -> Vec<u8>,
+    ) {
         use std::io::Read as _;
         let bytes = std::fs::read(path).unwrap();
         let mut src = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
@@ -1732,8 +1974,7 @@ mod tests {
             let mut data = Vec::new();
             e.read_to_end(&mut data).unwrap();
             let data = if entry == name { edit(data) } else { data };
-            out.start_file(entry, zip::write::SimpleFileOptions::default())
-                .unwrap();
+            out.start_file(entry, options).unwrap();
             out.write_all(&data).unwrap();
         }
         std::fs::write(path, out.finish().unwrap().into_inner()).unwrap();
@@ -1905,13 +2146,10 @@ mod tests {
         assert!(p.is_empty());
     }
 
-    #[test]
-    fn saves_keep_assets_of_unknown_objects_this_build_skipped() {
-        use std::io::Read as _;
-        // A capture as a newer build left it: two objects of a type this build does not know,
-        // using an asset this build sees as corrupt and one over its size limit.
-        let dir = tempfile::tempdir().unwrap();
-        let w = worker(dir.path());
+    /// A capture as a newer build left it: two objects of a type this build does not know,
+    /// using an asset this build sees as corrupt and one over its size limit. Returns it as
+    /// the editor would have it open, and those two assets' entry names.
+    fn capture_with_orphan_assets(w: &Worker) -> (Opened, [String; 2]) {
         let opened = w.run(Job::Capture(capture_job())).opened.unwrap();
         let path = opened.path.clone().unwrap();
         let corrupt = sc_format::sha256_hex(b"what the newer build meant");
@@ -1944,33 +2182,76 @@ mod tests {
             z.write_all(&big).unwrap();
             z.finish().unwrap();
         }
-        let raw = |path: &Path| -> Vec<(u32, Vec<u8>)> {
-            let mut a = zip::ZipArchive::new(std::fs::File::open(path).unwrap()).unwrap();
-            names
-                .iter()
-                .map(|n| {
-                    let mut e = a.get_raw_by_raw_name(n.as_bytes()).unwrap();
-                    let mut out = Vec::new();
-                    e.read_to_end(&mut out).unwrap();
-                    (e.crc32(), out)
-                })
-                .collect()
-        };
-        let before = raw(&path);
         let (contents, version) = sc_format::read_versioned(&path).unwrap();
         assert_eq!(contents.document.unknown_objects.len(), 2);
         let reopened = Opened {
             contents,
-            path: Some(path.clone()),
+            path: Some(path),
             version: Some(version),
             name: "cap".into(),
             save_failed: false,
         };
+        (reopened, names)
+    }
+
+    /// The raw (still compressed) bytes and CRC of entries `names` of the archive at `path`.
+    fn raw_entries(path: &Path, names: &[String]) -> Vec<(u32, Vec<u8>)> {
+        use std::io::Read as _;
+        let mut a = zip::ZipArchive::new(std::fs::File::open(path).unwrap()).unwrap();
+        names
+            .iter()
+            .map(|n| {
+                let mut e = a.get_raw_by_raw_name(n.as_bytes()).unwrap();
+                let mut out = Vec::new();
+                e.read_to_end(&mut out).unwrap();
+                (e.crc32(), out)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn saves_keep_assets_of_unknown_objects_this_build_skipped() {
+        let dir = tempfile::tempdir().unwrap();
+        let w = worker(dir.path());
+        let (reopened, names) = capture_with_orphan_assets(&w);
+        let path = reopened.path.clone().unwrap();
+        let before = raw_entries(&path, &names);
         let mut e = export_opened(&reopened, 2);
         e.doc.objects.push(highlight(0.0));
         let saved = w.run(Job::Save(e)).saved.unwrap();
         assert_eq!(saved.path, path);
-        assert_eq!(raw(&path), before, "carried over byte for byte");
+        assert_eq!(
+            raw_entries(&path, &names),
+            before,
+            "carried over byte for byte"
+        );
+    }
+
+    #[test]
+    fn a_save_declined_because_the_file_changed_keeps_its_carried_assets() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut w = worker(dir.path());
+        let (reopened, names) = capture_with_orphan_assets(&w);
+        let path = reopened.path.clone().unwrap();
+        let before = raw_entries(&path, &names);
+        let mut e = export_opened(&reopened, 2);
+        e.doc.objects.push(highlight(0.0));
+        w.before_replace = Some(|p: &Path| {
+            std::fs::write(p, b"written elsewhere").unwrap();
+        });
+        let done = w.run(Job::Save(e));
+        assert!(
+            done.message.contains("changed elsewhere"),
+            "{}",
+            done.message
+        );
+        let saved = done.saved.unwrap();
+        assert_ne!(saved.path, path, "saved as a new capture");
+        assert_eq!(
+            raw_entries(&saved.path, &names),
+            before,
+            "the new capture carries the assets byte for byte"
+        );
     }
 
     #[test]
