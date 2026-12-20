@@ -690,8 +690,9 @@ fn an_unstamped_file_with_nothing_the_old_renderer_got_wrong_keeps_its_renders()
     let mut job = capture_job();
     job.doc
         .objects
-        .push(sc_core::Object::new(sc_core::ObjectKind::Highlight {
-            rect: sc_core::Rect::new(1.0, 1.0, 3.0, 2.0),
+        .push(sc_core::Object::new(sc_core::ObjectKind::Line {
+            start: sc_core::Point::new(1.0, 1.0),
+            end: sc_core::Point::new(3.0, 2.0),
         }));
     let path = w.run(Job::Capture(job)).opened.unwrap().path.unwrap();
     let fake = RgbaImage::from_pixel(6, 4, image::Rgba([1, 2, 3, 255]));
@@ -703,6 +704,22 @@ fn an_unstamped_file_with_nothing_the_old_renderer_got_wrong_keeps_its_renders()
         w.read_flattened(&path).unwrap().get_pixel(0, 0).0,
         [1, 2, 3, 255]
     );
+}
+
+#[test]
+fn an_unstamped_file_with_a_kind_the_old_renderer_drew_differently_is_rendered_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let w = worker(dir.path());
+    let mut job = capture_job();
+    job.doc
+        .objects
+        .push(sc_core::Object::new(sc_core::ObjectKind::Highlight {
+            rect: sc_core::Rect::new(1.0, 1.0, 3.0, 2.0),
+        }));
+    let path = w.run(Job::Capture(job)).opened.unwrap().path.unwrap();
+    drop_renderer_stamp(&path);
+    assert_eq!(sc_format::read_flattened(&path).unwrap(), None);
+    assert_eq!(sc_format::read_thumbnail(&path).unwrap(), None);
 }
 
 #[test]

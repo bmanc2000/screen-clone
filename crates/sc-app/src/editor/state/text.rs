@@ -88,6 +88,11 @@ impl EditorState {
 
     /// Starts typing a new text box (`tail` `None`) or callout at `rect`.
     pub(super) fn begin_new_text(&mut self, rect: Rect, tail: Option<Point>) {
+        // Refuse before any typing: at the cap the commit would be refused and the text lost.
+        if self.at_object_cap() {
+            self.notice_too_many();
+            return;
+        }
         let slot = if tail.is_some() {
             StyleSlot::Callout
         } else {

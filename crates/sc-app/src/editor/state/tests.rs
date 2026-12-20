@@ -646,3 +646,22 @@ fn a_refused_insert_leaves_a_notice_and_the_document_valid() {
     assert_eq!(e.take_notice(), None);
     assert_eq!(e.doc().validate(), Ok(()));
 }
+
+#[test]
+fn at_the_object_cap_a_new_text_box_is_refused_before_typing() {
+    let mut e = editor();
+    for _ in 0..sc_core::MAX_OBJECTS {
+        assert!(e.exec(
+            Command::Insert {
+                index: usize::MAX,
+                object: Object::new(sc_core::ObjectKind::Highlight {
+                    rect: Rect::new(0.0, 0.0, 5.0, 5.0),
+                }),
+            },
+            false
+        ));
+    }
+    e.begin_new_text(Rect::new(1.0, 1.0, 50.0, 20.0), None);
+    assert!(e.text_edit().is_none(), "no box to type into");
+    assert!(e.take_notice().unwrap().contains("5000"));
+}

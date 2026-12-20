@@ -461,8 +461,15 @@ Notes:
 - [x] Image size / canvas resize; colour picker
 - [x] Layers list with hide and lock
 - [x] Golden images for every tool in both themes' defaults
-- [ ] Lower flatten peak memory at the 64 MP cap; drop intermediates early (about six full-size buffers are alive at once, ~1.3 GiB; M4 review round 1)
-- [ ] Independent code review; findings addressed
+- [x] Independent code review; findings addressed
+  - 2026-12-20: one full review (16 findings: 13 fixed, 3 declined) and two fix rounds under the
+    review budget in CLAUDE.md, all on PR #4. No path leaks original pixels under a redaction
+    into exports, copies, thumbnails or `flattened.png`. Added: a `renderer` stamp in the
+    manifest (stored renders of older files are trusted only for arrow, line, shape and text;
+    anything else is rendered again), blur/pixelate floors of 10/8 px, a 5,000-object cap
+    enforced at insert (a new text box is refused before typing), a single presets writer.
+    Declined: flatten peak memory at the 64 MP cap (moved to M5), cosmetic step-number and
+    cache-key notes. The tools have not yet been tried by hand on a real capture.
 
 Notes:
 
@@ -535,6 +542,7 @@ Notes:
 - [ ] `.snagx` import (single file and whole folder)
 - [ ] Installer (`task package`) and start-with-Windows option
 - [ ] Performance pass: capture-to-editor under 1 s on a 4K monitor
+- [ ] Lower flatten peak memory at the 64 MP cap; drop intermediates early (about six full-size buffers are alive at once, ~1.3 GiB; M4 review round 1)
 - [ ] Stream `.scln` archives straight to the `.part` file instead of building them in memory
   (removes the carry memory findings from M3 review rounds 6-7)
 - [ ] Independent code review; findings addressed

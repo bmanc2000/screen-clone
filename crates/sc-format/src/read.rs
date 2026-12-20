@@ -122,9 +122,11 @@ impl<R: Read + Seek> Archive<R> {
     }
 
     /// True when the stored renders can be used: written by a current renderer, or the
-    /// document has nothing the older renderer drew differently (no blur or pixelate,
-    /// magnify or spotlight, no unknown objects, no effects, no output scale), so its output
-    /// is identical.
+    /// document holds only object kinds the older renderer drew exactly as this one does
+    /// (arrow, line, shape, text) and has no unknown objects, effects or output scale.
+    /// It is an allowlist on purpose: the pre-M4 renderer drew callouts, steps, pens and
+    /// images as placeholder boxes and blended highlights differently, so anything not
+    /// listed is rendered again.
     pub(super) fn renders_trusted(&mut self) -> Result<bool> {
         if self.manifest()?.renders_are_current() {
             return Ok(true);
@@ -133,12 +135,13 @@ impl<R: Read + Seek> Archive<R> {
         Ok(doc.unknown_objects.is_empty()
             && doc.effects.is_none()
             && doc.scale.is_none()
-            && !doc.objects.iter().any(|o| {
+            && doc.objects.iter().all(|o| {
                 matches!(
                     o.kind,
-                    ObjectKind::Blur { .. }
-                        | ObjectKind::Magnify { .. }
-                        | ObjectKind::Spotlight { .. }
+                    ObjectKind::Arrow { .. }
+                        | ObjectKind::Line { .. }
+                        | ObjectKind::Shape { .. }
+                        | ObjectKind::Text { .. }
                 )
             }))
     }

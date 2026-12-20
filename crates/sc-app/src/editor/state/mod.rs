@@ -127,6 +127,18 @@ impl EditorState {
         self.notice.take()
     }
 
+    /// True when the document already holds as many objects as a capture may.
+    pub(super) fn at_object_cap(&self) -> bool {
+        self.doc.objects.len() + self.doc.unknown_objects.len() >= sc_core::MAX_OBJECTS
+    }
+
+    pub(super) fn notice_too_many(&mut self) {
+        self.notice = Some(format!(
+            "Can't add more: a capture holds at most {} annotations",
+            sc_core::MAX_OBJECTS
+        ));
+    }
+
     pub fn doc(&self) -> &Document {
         &self.doc
     }
@@ -217,10 +229,7 @@ impl EditorState {
             Err(e) => {
                 tracing::warn!(error = %e, "edit rejected");
                 if e == sc_core::command::CommandError::TooManyObjects {
-                    self.notice = Some(format!(
-                        "Can't add more: a capture holds at most {} annotations",
-                        sc_core::MAX_OBJECTS
-                    ));
+                    self.notice_too_many();
                 }
                 false
             }
