@@ -25,6 +25,18 @@ const CARD_MIN_WIDTH: f32 = 180.0;
 const CARD_THUMB: f32 = 132.0;
 const CARD_TEXT: f32 = 84.0;
 const GAP: f32 = 16.0;
+const HEADING: f32 = 30.0;
+const LIST_ROW: f32 = 58.0;
+/// How long the search box waits after the last keystroke before querying.
+const SEARCH_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(200);
+
+/// One row of the scrolling content; see [`LibraryWindow::layout`].
+#[derive(Debug, Clone, PartialEq)]
+enum Row {
+    Heading(String),
+    Cards(Vec<usize>),
+    Item(usize),
+}
 
 /// Which captures the sidebar has picked.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -211,7 +223,11 @@ pub struct LibraryWindow {
     /// Shown while true; closing the window clears it.
     pub open: bool,
     filter: Filter,
+    /// What is typed in the search box, and what the list was last queried with: the query
+    /// waits until typing pauses for [`SEARCH_DEBOUNCE`].
     search: String,
+    applied_search: String,
+    search_edited: Option<std::time::Instant>,
     sort: Sort,
     list_view: bool,
     selected: Option<PathBuf>,
@@ -238,7 +254,7 @@ impl LibraryWindow {
         let key = ListKey {
             revision: lib.revision(),
             filter: self.filter.clone(),
-            search: self.search.clone(),
+            search: self.applied_search.clone(),
             sort: self.sort,
             day: now.date(),
         };
@@ -246,7 +262,7 @@ impl LibraryWindow {
             return;
         }
         let mut q = self.filter.query(now);
-        q.text.clone_from(&self.search);
+        q.text.clone_from(&self.applied_search);
         q.sort = self.sort;
         let result = lib.search(&q).and_then(|e| Ok((e, lib.counts()?)));
         match result {
@@ -281,6 +297,15 @@ impl LibraryWindow {
     ) -> Vec<LibraryAction> {
         let mut actions = Vec::new();
         let t = *theme::tokens(ui.ctx().theme());
+        if self.search != self.applied_search {
+            let since = self.search_edited.map_or(SEARCH_DEBOUNCE, |t| t.elapsed());
+            if since >= SEARCH_DEBOUNCE {
+                self.applied_search.clone_from(&self.search);
+            } else {
+                ui.ctx()
+                    .request_repaint_after(SEARCH_DEBOUNCE.saturating_sub(since));
+            }
+        }
         if let Some(lib) = lib {
             self.refresh(lib, now);
         } else {
@@ -320,7 +345,7 @@ impl LibraryWindow {
                 }
                 egui::ScrollArea::vertical()
                     .auto_shrink(false)
-                    .show(ui, |ui| {
+                    .show_viewport(ui, |ui, viewport| {
                         if self.entries.is_empty() {
                             ui.add_space(40.0);
                             ui.vertical_centered(|ui| {
@@ -331,10 +356,8 @@ impl LibraryWindow {
                                 };
                                 ui.label(RichText::new(msg).color(t.text_muted));
                             });
-                        } else if self.list_view {
-                            self.list(ui, &t, thumbs, now, &mut actions);
                         } else {
-                            self.grid(ui, &t, thumbs, now, &mut actions);
+                            self.body(ui, viewport, &t, thumbs, now, &mut actions);
                         }
                     });
             });
@@ -494,15 +517,18 @@ impl LibraryWindow {
                         ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                             let (r, _) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
                             paint_icon(ui.painter(), r, Icon::Search, t.text_muted);
-                            ui.add(
+                            let resp = ui.add(
                                 egui::TextEdit::singleline(&mut self.search)
                                     .frame(egui::Frame::NONE)
                                     .hint_text("Search names, apps, windows, URLs, tags")
                                     .desired_width(ui.available_width().clamp(120.0, 360.0)),
-                            )
-                            .widget_info(|| {
+                            );
+                            resp.widget_info(|| {
                                 egui::WidgetInfo::labeled(egui::Role::SearchInput, true, "Search")
                             });
+                            if resp.changed() {
+                                self.search_edited = Some(std::time::Instant::now());
+                            }
                         });
                     });
             });
@@ -529,71 +555,102 @@ impl LibraryWindow {
         out
     }
 
-    fn grid(
+    /// The scrolling content as rows of known height: group headings, then rows of cards
+    /// (grid) or one row per capture (list).
+    fn layout(&self, now: &Zoned, cols: usize) -> Vec<(Row, f32)> {
+        let mut rows = Vec::new();
+        for (label, items) in self.groups(now) {
+            if let Some(l) = label {
+                rows.push((Row::Heading(l), HEADING));
+            }
+            if self.list_view {
+                rows.extend(items.into_iter().map(|i| (Row::Item(i), LIST_ROW)));
+            } else {
+                rows.extend(
+                    items
+                        .chunks(cols)
+                        .map(|c| (Row::Cards(c.to_vec()), CARD_THUMB + CARD_TEXT + GAP)),
+                );
+            }
+        }
+        rows
+    }
+
+    /// Draws only the rows inside `viewport`, so thousands of captures cost no more per
+    /// frame than a screenful (and only visible thumbnails are loaded).
+    fn body(
         &mut self,
         ui: &mut Ui,
+        viewport: Rect,
         t: &Tokens,
         thumbs: Option<&Thumbnails>,
         now: &Zoned,
         actions: &mut Vec<LibraryAction>,
     ) {
-        let avail = ui.available_width();
+        let width = ui.available_width();
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let cols = (((avail + GAP) / (CARD_MIN_WIDTH + GAP)).floor() as usize).max(1);
+        let cols = (((width + GAP) / (CARD_MIN_WIDTH + GAP)).floor() as usize).max(1);
         #[allow(clippy::cast_precision_loss)]
-        let card_w = ((avail + GAP) / cols as f32 - GAP).max(CARD_MIN_WIDTH);
-        for (label, items) in self.groups(now) {
-            if let Some(l) = label {
-                ui.label(RichText::new(l).strong().color(t.text));
-                ui.add_space(8.0);
-            }
-            for row in items.chunks(cols) {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = GAP;
-                    for &i in row {
+        let card_w = ((width + GAP) / cols as f32 - GAP).max(CARD_MIN_WIDTH);
+        let rows = self.layout(now, cols);
+        let total: f32 = rows.iter().map(|(_, h)| h).sum();
+        ui.set_height(total);
+        let origin = ui.max_rect().min;
+        let mut y = 0.0;
+        for (row, h) in rows {
+            let visible = y + h >= viewport.min.y && y <= viewport.max.y;
+            if visible {
+                let rect = Rect::from_min_size(origin + vec2(0.0, y), vec2(width, h));
+                ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| match row {
+                    Row::Heading(l) => {
+                        ui.add_space(4.0);
+                        ui.label(RichText::new(l).strong().color(t.text));
+                    }
+                    Row::Cards(items) => {
+                        ui.horizontal_top(|ui| {
+                            ui.spacing_mut().item_spacing.x = GAP;
+                            for i in items {
+                                self.show_card(ui, i, card_w, t, thumbs, now, actions);
+                            }
+                        });
+                    }
+                    Row::Item(i) => {
                         let e = self.entries[i].clone();
                         let selected = self.selected.as_ref() == Some(&e.path);
                         let tex = thumbs.and_then(|th| th.get(ui.ctx(), &e.path, e.modified_ns));
-                        let resp = card(ui, t, &e, tex.as_ref(), selected, card_w, now);
-                        if resp.clicked() {
-                            self.select(&e);
-                        }
-                        if resp.double_clicked() && !e.in_trash {
-                            actions.push(LibraryAction::Open(e.path.clone()));
-                        }
+                        let resp = list_row(ui, t, &e, tex.as_ref(), selected, now);
+                        self.clicked(&e, &resp, actions);
                     }
                 });
-                ui.add_space(GAP);
             }
+            y += h;
         }
     }
 
-    fn list(
+    #[allow(clippy::too_many_arguments)]
+    fn show_card(
         &mut self,
         ui: &mut Ui,
+        i: usize,
+        width: f32,
         t: &Tokens,
         thumbs: Option<&Thumbnails>,
         now: &Zoned,
         actions: &mut Vec<LibraryAction>,
     ) {
-        for (label, items) in self.groups(now) {
-            if let Some(l) = label {
-                ui.add_space(6.0);
-                ui.label(RichText::new(l).strong().color(t.text));
-                ui.add_space(4.0);
-            }
-            for i in items {
-                let e = self.entries[i].clone();
-                let selected = self.selected.as_ref() == Some(&e.path);
-                let tex = thumbs.and_then(|th| th.get(ui.ctx(), &e.path, e.modified_ns));
-                let resp = list_row(ui, t, &e, tex.as_ref(), selected, now);
-                if resp.clicked() {
-                    self.select(&e);
-                }
-                if resp.double_clicked() && !e.in_trash {
-                    actions.push(LibraryAction::Open(e.path.clone()));
-                }
-            }
+        let e = self.entries[i].clone();
+        let selected = self.selected.as_ref() == Some(&e.path);
+        let tex = thumbs.and_then(|th| th.get(ui.ctx(), &e.path, e.modified_ns));
+        let resp = card(ui, t, &e, tex.as_ref(), selected, width, now);
+        self.clicked(&e, &resp, actions);
+    }
+
+    fn clicked(&mut self, e: &Entry, resp: &egui::Response, actions: &mut Vec<LibraryAction>) {
+        if resp.clicked() {
+            self.select(e);
+        }
+        if resp.double_clicked() && !e.in_trash {
+            actions.push(LibraryAction::Open(e.path.clone()));
         }
     }
 

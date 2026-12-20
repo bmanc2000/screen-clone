@@ -372,6 +372,39 @@ Notes:
     dialog, clipboard), filmstrip switching, and capture → editor → Ctrl+S → library with a
     real capture. The app was started and ran without errors (index created and synced).
 
+- 2026-12-19 (review fixes, separate review agent): 10 findings and 2 nits addressed.
+  - Trash: if the trash time cannot be stamped the move is undone; the index records
+    `trashed_at` (schema v2, which rebuilds the index) and the purge needs both it and the file
+    time to be over 30 days old, so future times, a skewed clock and files moved into `Trash`
+    by Explorer are safe (tests for each).
+  - Quit: the last saves are queued behind everything in flight (captures included), then the
+    worker is stopped with a `Shutdown` job and joined (30 s timeout, logged); also on
+    `on_exit`. Nothing runs saves in parallel any more (test: quitting with five captures
+    queued writes all five).
+  - Saves: an existing file that cannot be read is retried briefly and the save then fails
+    (kept for retry) instead of overwriting library tags; the worker remembers the moves it
+    made, so a save queued before a trash or restore follows the file; a file deleted outside
+    the app is saved as a new capture with a message, not silently recreated; a document
+    without a file keeps the one its first save created (no `_2`). Tests for each.
+  - Limits: 1 GiB decompressed per archive, 32 MiB per asset, 16 MiB per thumbnail entry;
+    thumbnails over 320 × 2048 are refused with decode limits before any texture is made.
+  - Index: refreshes are serialised and explicit ones always re-read (file times are only as
+    fine as the system timer, so two quick saves can share one; found by the new concurrency
+    test); keys are case-insensitive on Windows; tags load in batched queries; `entry` looks
+    up by key; watcher batches flush after 2 s at most and turn into a full sync above 256
+    paths; start-up removes our stale `.part` files and empty reservations older than a minute.
+  - Library window: search waits for a 200 ms pause in typing; the grid and list draw only the
+    rows in view (test: 300 captures lay out fewer than 60 cards). Queries still run on the UI
+    thread, but only when the index, filter, sort or applied search changes. Timings with
+    5000 captures (debug build; `five_thousand_captures` tests in sc-library and sc-app, run
+    with `--ignored --nocapture`): first sync 5.0 s, unchanged sync 110 ms, search of all
+    16 ms, text search 16 ms, counts 4 ms, entry 0.06 ms; a library frame that re-queries
+    20 ms, other frames 3 ms.
+  - Declined: moving queries off the UI thread (the change-only, debounced queries cost about
+    20 ms in a debug build at 5000 captures; revisit if libraries grow much larger). A missing
+    file is saved as a new capture rather than failing the save, so edits are never stuck in
+    memory.
+
 ## M4 Full toolset
 
 - [ ] Callout, step (auto-numbering), highlight, pen

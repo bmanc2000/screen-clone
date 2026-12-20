@@ -15,7 +15,7 @@ mod thumbs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result};
@@ -172,9 +172,7 @@ struct App {
     include_cursor: bool,
     last_region: Option<PxRect>,
     /// The single worker that copies and saves images, and its one-line results.
-    saver: Sender<output::Job>,
-    /// What the worker runs jobs with; used directly for the last saves when quitting.
-    worker: output::Worker,
+    saver: output::Saver,
     saved_rx: Receiver<output::Done>,
     status: Option<String>,
     editor: Editor,
@@ -270,15 +268,15 @@ impl App {
                 .spawn(move || fonts.preload(&sc_core::Style::default().font_family));
         }
         let (library, watcher) = open_library(ctx);
-        let worker = output::Worker {
-            fonts: fonts.clone(),
-            clipboard: true,
-            dir: library.as_ref().map(|l| l.root().to_path_buf()),
-            library: library.clone(),
-        };
+        let worker = output::Worker::new(
+            fonts.clone(),
+            true,
+            library.as_ref().map(|l| l.root().to_path_buf()),
+            library.clone(),
+        );
         let (saved_tx, saved_rx) = channel();
         let wake = ctx.clone();
-        let saver = output::spawn_saver(worker.clone(), move |msg| {
+        let saver = output::spawn_saver(worker, move |msg| {
             let _ = saved_tx.send(msg);
             wake.request_repaint();
         });
@@ -303,7 +301,6 @@ impl App {
             include_cursor: false,
             last_region: None,
             saver,
-            worker,
             saved_rx,
             status: None,
             editor,
@@ -426,7 +423,11 @@ impl App {
 
     /// Opens the library file `path` in the editor (unless it is already open).
     fn open_capture(&mut self, path: PathBuf) {
-        if self.editor.path() != Some(path.as_path()) {
+        if !self
+            .editor
+            .path()
+            .is_some_and(|p| sc_library::same_path(p, &path))
+        {
             self.send(output::Job::Load(path));
         }
     }
@@ -485,21 +486,26 @@ impl App {
         }
     }
 
-    /// Before quitting: writes unsaved edits and any saves still queued or failed, here on
-    /// the UI thread, because the worker thread ends with the process.
-    fn save_before_quit(&mut self) {
-        let mut exports: Vec<editor::Export> = self.pending.all().cloned().collect();
-        exports.extend(self.editor.take_unsaved());
-        for e in exports {
-            let done = self.worker.run(output::Job::Save(e));
-            if done.saved.is_none() {
-                tracing::error!(message = %done.message, "could not save edits before quitting");
-            }
+    /// Before quitting: queues unsaved edits and failed saves behind every job already queued
+    /// (captures included), then waits for the worker to finish them all. Everything runs on
+    /// the worker, one job at a time.
+    fn finish_before_quit(&mut self) {
+        if self.quitting {
+            return;
+        }
+        self.quitting = true;
+        let mut last = self.pending.retry();
+        last.extend(self.editor.take_unsaved());
+        for e in last {
+            self.send(output::Job::Save(e));
+        }
+        if !self.saver.finish(QUIT_TIMEOUT) {
+            tracing::error!("quitting before every save finished; see the errors above");
         }
     }
 
     fn send(&mut self, job: output::Job) {
-        if self.saver.send(job).is_err() {
+        if !self.saver.send(job) {
             tracing::error!("the output thread has stopped");
             self.set_status("Saving is unavailable; see the log");
         }
@@ -579,7 +585,7 @@ impl App {
         if self.dialog_open.swap(true, Ordering::SeqCst) {
             return;
         }
-        let saver = self.saver.clone();
+        let saver = self.saver.sender();
         let open = Arc::clone(&self.dialog_open);
         let dir = self.library.as_ref().map(|l| l.root().to_path_buf());
         let spawned = std::thread::Builder::new()
@@ -659,6 +665,11 @@ impl App {
 }
 
 impl eframe::App for App {
+    /// Also reached when Windows ends the session: nothing queued is dropped.
+    fn on_exit(&mut self) {
+        self.finish_before_quit();
+    }
+
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         while let Ok(event) = self.hotkey_events.try_recv() {
             if event.state == HotKeyState::Pressed
@@ -669,8 +680,7 @@ impl eframe::App for App {
         }
         while let Ok(event) = self.menu_events.try_recv() {
             if event.id == self.quit_id {
-                self.quitting = true;
-                self.save_before_quit();
+                self.finish_before_quit();
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             } else if event.id == *self.show_editor_item.id() {
                 show_window(ctx);
@@ -805,6 +815,9 @@ impl eframe::App for App {
         }
     }
 }
+
+/// The longest quitting waits for queued captures and saves to be written.
+const QUIT_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// How long the editor is given to disappear before a capture started from it freezes the screen.
 const HIDE_BEFORE_CAPTURE: Duration = Duration::from_millis(250);

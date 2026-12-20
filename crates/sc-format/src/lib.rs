@@ -39,7 +39,7 @@ pub const FORMAT_VERSION: u32 = 1;
 /// Width of `thumbnail.webp` (narrower images keep their width).
 pub const THUMBNAIL_WIDTH: u32 = 320;
 /// Tallest thumbnail written, so a very tall, thin capture does not make a huge thumbnail.
-const THUMBNAIL_MAX_HEIGHT: u32 = 2048;
+pub const THUMBNAIL_MAX_HEIGHT: u32 = 2048;
 
 pub const MANIFEST: &str = "manifest.json";
 pub const DOCUMENT: &str = "document.json";
@@ -55,6 +55,12 @@ const MAX_ENTRIES: usize = 4096;
 const MAX_JSON_BYTES: u64 = 32 << 20;
 /// Largest image entry read, uncompressed.
 const MAX_IMAGE_BYTES: u64 = 512 << 20;
+/// Largest asset (cursor, pasted bitmap) read, uncompressed.
+const MAX_ASSET_BYTES: u64 = 32 << 20;
+/// Largest thumbnail read, uncompressed.
+pub const MAX_THUMBNAIL_BYTES: u64 = 16 << 20;
+/// Most bytes decompressed from one archive in total, across all entries.
+const MAX_TOTAL_BYTES: u64 = 1 << 30;
 /// Largest image accepted, per side, and the most memory a decoder may allocate.
 const MAX_IMAGE_SIDE: u32 = 32_768;
 const MAX_DECODE_ALLOC: u64 = 2 << 30;
@@ -70,6 +76,8 @@ pub enum FormatError {
     Missing(String),
     #[error("{name} is larger than the {limit}-byte limit")]
     TooLarge { name: String, limit: u64 },
+    #[error("the archive decompresses to more than {0} bytes")]
+    TooLargeInTotal(u64),
     #[error("the archive has too many entries ({0})")]
     TooManyEntries(usize),
     #[error("the archive has an unsafe entry name {0:?}")]
@@ -338,6 +346,8 @@ pub fn save_new(
 /// An open archive whose entry count and names have been checked.
 struct Archive<R> {
     zip: ZipArchive<R>,
+    /// Bytes this archive may still decompress; see [`MAX_TOTAL_BYTES`].
+    budget: u64,
 }
 
 /// True when an entry name is a plain relative path: no drive, root, `..` or backslash.
@@ -362,28 +372,38 @@ impl<R: Read + Seek> Archive<R> {
                 return Err(FormatError::UnsafeName(name.into_owned()));
             }
         }
-        Ok(Self { zip })
+        Ok(Self {
+            zip,
+            budget: MAX_TOTAL_BYTES,
+        })
     }
 
     /// The bytes of entry `name`, or `None` if it is missing. Reads at most `limit` bytes,
-    /// whatever size the archive claims.
+    /// and no more than what is left of the archive's total budget, whatever size the archive
+    /// claims.
     fn read(&mut self, name: &str, limit: u64) -> Result<Option<Vec<u8>>> {
         let entry = match self.zip.by_name(name) {
             Ok(e) => e,
             Err(zip::result::ZipError::FileNotFound) => return Ok(None),
             Err(e) => return Err(e.into()),
         };
+        let cap = limit.min(self.budget);
         let mut out = Vec::new();
         entry
-            .take(limit + 1)
+            .take(cap + 1)
             .read_to_end(&mut out)
             .map_err(zip::result::ZipError::Io)?;
-        if out.len() as u64 > limit {
+        let n = out.len() as u64;
+        if n > limit {
             return Err(FormatError::TooLarge {
                 name: name.to_owned(),
                 limit,
             });
         }
+        if n > self.budget {
+            return Err(FormatError::TooLargeInTotal(MAX_TOTAL_BYTES));
+        }
+        self.budget -= n;
         Ok(Some(out))
     }
 
@@ -455,7 +475,10 @@ fn decode_png(name: &str, bytes: &[u8]) -> Result<RgbaImage> {
 /// When the archive is corrupt, a required part is missing, the version is newer than this
 /// build supports, an entry is over its size limit, or the parts disagree.
 pub fn read_from<R: Read + Seek>(reader: R) -> Result<Contents> {
-    let mut a = Archive::new(reader)?;
+    read_archive(Archive::new(reader)?)
+}
+
+fn read_archive<R: Read + Seek>(mut a: Archive<R>) -> Result<Contents> {
     a.manifest()?;
     let document = a.document()?;
     let base_png = a.require(BASE, MAX_IMAGE_BYTES)?;
@@ -473,7 +496,7 @@ pub fn read_from<R: Read + Seek>(reader: R) -> Result<Contents> {
             return Err(FormatError::BadAsset(hash.to_owned()));
         }
         let name = asset_name(hash);
-        let bytes = a.require(&name, MAX_IMAGE_BYTES)?;
+        let bytes = a.require(&name, MAX_ASSET_BYTES)?;
         if sha256_hex(&bytes) != hash {
             return Err(FormatError::BadAsset(hash.to_owned()));
         }
@@ -522,7 +545,7 @@ pub fn read_summary(path: &Path) -> Result<Summary> {
 pub fn read_thumbnail(path: &Path) -> Result<Option<Vec<u8>>> {
     let mut a = open(path)?;
     a.manifest()?;
-    a.read(THUMBNAIL, MAX_IMAGE_BYTES)
+    a.read(THUMBNAIL, MAX_THUMBNAIL_BYTES)
 }
 
 /// The current render (`flattened.png`), decoded.

@@ -231,11 +231,11 @@ impl Editor {
 
     /// The open document's file moved (to or from the trash): save there from now on.
     pub fn retarget(&mut self, from: &Path, to: &Path) {
-        if let Some(o) = self
-            .open
-            .as_mut()
-            .filter(|o| o.path.as_deref() == Some(from))
-        {
+        if let Some(o) = self.open.as_mut().filter(|o| {
+            o.path
+                .as_deref()
+                .is_some_and(|p| sc_library::same_path(p, from))
+        }) {
             o.path = Some(to.to_path_buf());
         }
     }
@@ -662,7 +662,7 @@ impl Editor {
                         if !self
                             .recent
                             .iter()
-                            .any(|e| Some(e.path.as_path()) == current)
+                            .any(|e| current.is_some_and(|c| sc_library::same_path(c, &e.path)))
                         {
                             #[allow(clippy::cast_precision_loss)]
                             let aspect =
@@ -676,7 +676,8 @@ impl Editor {
                                 .and_then(|th| th.get(ui.ctx(), &e.path, e.modified_ns));
                             #[allow(clippy::cast_precision_loss)]
                             let aspect = e.width as f32 / e.height.max(1) as f32;
-                            let selected = Some(e.path.as_path()) == current;
+                            let selected =
+                                current.is_some_and(|c| sc_library::same_path(c, &e.path));
                             let resp = film_tile(
                                 ui,
                                 &t,

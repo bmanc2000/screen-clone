@@ -16,6 +16,10 @@ use crate::{Library, Result};
 
 /// The default quiet time before a burst of events is applied.
 pub const DEBOUNCE: Duration = Duration::from_millis(300);
+/// A batch is applied after this long even if events keep coming.
+const MAX_BATCH_AGE: Duration = Duration::from_secs(2);
+/// More distinct paths than this in one batch are handled by a full sync instead.
+const MAX_BATCH_PATHS: usize = 256;
 
 /// A running watcher. Dropping it stops watching.
 #[derive(Debug)]
@@ -47,10 +51,12 @@ pub fn watch(
         .spawn(move || {
             // Ends when the watcher (which owns the sender) is dropped.
             while let Ok(first) = rx.recv() {
+                let started = std::time::Instant::now();
                 let mut batch = Batch::default();
                 batch.add(first);
-                loop {
-                    match rx.recv_timeout(debounce) {
+                // Wait for quiet, but never longer than MAX_BATCH_AGE in all.
+                while let Some(left) = MAX_BATCH_AGE.checked_sub(started.elapsed()) {
+                    match rx.recv_timeout(debounce.min(left)) {
                         Ok(e) => batch.add(e),
                         Err(RecvTimeoutError::Timeout) => break,
                         Err(RecvTimeoutError::Disconnected) => return,
@@ -69,17 +75,24 @@ pub fn watch(
 
 /// Paths named by a burst of events.
 #[derive(Debug, Default)]
-struct Batch {
+pub(crate) struct Batch {
     paths: BTreeSet<PathBuf>,
     rescan: bool,
 }
 
 impl Batch {
-    fn add(&mut self, event: notify::Result<notify::Event>) {
+    pub(crate) fn add(&mut self, event: notify::Result<notify::Event>) {
         match event {
             Ok(e) => {
                 self.rescan |= e.need_rescan();
-                self.paths.extend(e.paths);
+                if !self.rescan {
+                    self.paths.extend(e.paths);
+                }
+                if self.paths.len() > MAX_BATCH_PATHS {
+                    // Too many to re-read one by one; a sync compares sizes and times instead.
+                    self.rescan = true;
+                    self.paths.clear();
+                }
             }
             Err(e) => {
                 tracing::warn!(error = %e, "file watcher error; rescanning the library");
@@ -101,5 +114,25 @@ impl Batch {
             changed |= library.refresh_path(p)?;
         }
         Ok(changed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn large_batches_become_a_full_sync() {
+        let mut b = Batch::default();
+        for i in 0..=MAX_BATCH_PATHS {
+            b.add(Ok(
+                notify::Event::default().add_path(PathBuf::from(format!("{i}.scln")))
+            ));
+        }
+        assert!(b.rescan);
+        assert!(b.paths.is_empty(), "paths are not kept once a sync is due");
+        let mut b = Batch::default();
+        b.add(Ok(notify::Event::default().add_path("a.scln".into())));
+        assert!(!b.rescan && b.paths.len() == 1);
     }
 }

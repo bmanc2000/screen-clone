@@ -46,11 +46,26 @@ pub fn load(path: &Path) -> Option<ColorImage> {
             return None;
         }
     };
-    let img = image::load_from_memory_with_format(&bytes, image::ImageFormat::WebP)
+    decode(&bytes)
         .inspect_err(|e| tracing::debug!(path = %path.display(), error = %e, "bad thumbnail"))
-        .ok()?
-        .to_rgba8();
-    Some(ColorImage::from_rgba_unmultiplied(
+        .ok()
+}
+
+/// Decodes thumbnail bytes, refusing anything larger than a thumbnail can be (320 × 2048)
+/// before allocating for it, so a crafted file cannot make the UI thread upload a huge
+/// texture.
+pub fn decode(bytes: &[u8]) -> image::ImageResult<ColorImage> {
+    let mut reader =
+        image::ImageReader::with_format(std::io::Cursor::new(bytes), image::ImageFormat::WebP);
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(sc_format::THUMBNAIL_WIDTH);
+    limits.max_image_height = Some(sc_format::THUMBNAIL_MAX_HEIGHT);
+    limits.max_alloc = Some(
+        u64::from(sc_format::THUMBNAIL_WIDTH) * u64::from(sc_format::THUMBNAIL_MAX_HEIGHT) * 8,
+    );
+    reader.limits(limits);
+    let img = reader.decode()?.to_rgba8();
+    Ok(ColorImage::from_rgba_unmultiplied(
         [img.width() as usize, img.height() as usize],
         img.as_raw(),
     ))
@@ -137,6 +152,23 @@ mod tests {
         std::fs::write(dir.path().join("bad.scln"), b"nope").unwrap();
         assert!(load(&dir.path().join("bad.scln")).is_none());
         assert!(load(&dir.path().join("missing.scln")).is_none());
+    }
+
+    #[test]
+    fn oversized_thumbnails_are_refused() {
+        let encode = |w: u32, h: u32| {
+            use image::ImageEncoder as _;
+            let img = image::RgbaImage::new(w, h);
+            let mut out = Vec::new();
+            image::codecs::webp::WebPEncoder::new_lossless(&mut out)
+                .write_image(img.as_raw(), w, h, image::ExtendedColorType::Rgba8)
+                .unwrap();
+            out
+        };
+        assert!(decode(&encode(320, 2048)).is_ok());
+        assert!(decode(&encode(321, 10)).is_err());
+        assert!(decode(&encode(10, 2049)).is_err());
+        assert!(decode(b"not webp").is_err());
     }
 
     #[test]

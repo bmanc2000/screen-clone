@@ -184,6 +184,8 @@ fn search_box_filters_as_you_type() {
     h.run();
     h.get_by_label("Search").type_text("TERMINAL");
     h.run();
+    assert_eq!(shown(&h).len(), 3, "no query while typing");
+    std::thread::sleep(SEARCH_DEBOUNCE);
     h.run();
     assert_eq!(shown(&h), ["b"]);
 }
@@ -255,6 +257,44 @@ fn trash_view_offers_restore_and_refreshes_on_changes() {
         h.state().actions,
         [LibraryAction::Op(LibraryOp::Restore(trashed))]
     );
+}
+
+#[test]
+fn only_visible_captures_are_laid_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("lib");
+    let lib = Library::open(&root, &dir.path().join("library.db")).unwrap();
+    capture(
+        &root,
+        "c0",
+        "Edge",
+        "Same title",
+        "2026-12-19T11:00:00Z",
+        false,
+    );
+    for i in 1..300 {
+        std::fs::copy(root.join("c0.scln"), root.join(format!("c{i}.scln"))).unwrap();
+    }
+    lib.sync().unwrap();
+    let mut window = LibraryWindow::default();
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(1440.0, 900.0))
+        .build_ui(|ui| {
+            window.show(ui, Some(&lib), None, &now());
+        });
+    h.run();
+    let shown = h.query_all_by_label("Same title").count();
+    assert!(shown > 0 && shown < 60, "{shown} of 300 cards laid out");
+    drop(h);
+    window.list_view = true;
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(1440.0, 900.0))
+        .build_ui(|ui| {
+            window.show(ui, Some(&lib), None, &now());
+        });
+    h.run();
+    let shown = h.query_all_by_label("Same title").count();
+    assert!(shown > 0 && shown < 40, "{shown} of 300 rows laid out");
 }
 
 #[test]
@@ -351,4 +391,44 @@ fn screenshot() {
         let img = h.render().unwrap();
         img.save(out.join(format!("library-{name}.png"))).unwrap();
     }
+}
+
+/// Frame times of the library window over 5000 captures.
+#[test]
+#[ignore = "manual: prints timings; run with --nocapture"]
+fn five_thousand_captures_frame_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("lib");
+    let lib = Library::open(&root, &dir.path().join("library.db")).unwrap();
+    capture(
+        &root,
+        "c0",
+        "Edge",
+        "Same title",
+        "2026-12-19T11:00:00Z",
+        false,
+    );
+    for i in 1..5000 {
+        std::fs::copy(root.join("c0.scln"), root.join(format!("c{i}.scln"))).unwrap();
+    }
+    lib.sync().unwrap();
+    let lib = std::sync::Arc::new(lib);
+    let shared = std::sync::Arc::clone(&lib);
+    let mut window = LibraryWindow::default();
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(1440.0, 900.0))
+        .build_ui(move |ui| {
+            window.show(ui, Some(&shared), None, &now());
+        });
+    h.step();
+    // A change in the index makes the next frame query all 5000 again.
+    lib.refresh_path(&root.join("c0.scln")).unwrap();
+    let t = std::time::Instant::now();
+    h.step();
+    println!("frame that re-queries 5000: {:?}", t.elapsed());
+    let t = std::time::Instant::now();
+    for _ in 0..10 {
+        h.step();
+    }
+    println!("later frames (no query): {:?} each", t.elapsed() / 10);
 }

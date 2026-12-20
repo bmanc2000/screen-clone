@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -72,6 +73,15 @@ fn sample(f: &Fixture) -> [PathBuf; 3] {
             &[],
         ),
     ]
+}
+
+fn set_mtime(path: &Path, t: SystemTime) {
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_modified(t)
+        .unwrap();
 }
 
 fn names(entries: &[Entry]) -> Vec<&str> {
@@ -351,19 +361,22 @@ fn trash_moves_restores_and_purges() {
     f.lib.sync().unwrap();
     assert_eq!(f.lib.counts().unwrap().all, 4);
 
-    // Purge: only captures trashed more than 30 days ago go.
+    // Purge: only captures trashed more than 30 days ago go, by both the index's record and
+    // the file's time.
     let t1 = f.lib.move_to_trash(&b).unwrap();
     let t2 = f.lib.move_to_trash(&restored).unwrap();
     let now = SystemTime::now();
-    let old = now - Duration::from_secs((TRASH_DAYS + 1) * 24 * 3600);
-    std::fs::OpenOptions::new()
-        .write(true)
-        .open(&t1)
-        .unwrap()
-        .set_modified(old)
-        .unwrap();
+    let day = Duration::from_hours(24);
+    set_mtime(&t1, now - day * 31);
     std::fs::write(f.lib.trash_dir().join("keep.txt"), b"not ours").unwrap();
-    assert_eq!(f.lib.purge_trash(now).unwrap(), 1);
+    assert_eq!(
+        f.lib.purge_trash(now).unwrap(),
+        0,
+        "an old file time alone is not enough"
+    );
+    // A month later: t1 goes; t2's file time is in the future (a skewed clock), so it stays.
+    set_mtime(&t2, now + day * 40);
+    assert_eq!(f.lib.purge_trash(now + day * 31).unwrap(), 1);
     assert!(!t1.exists() && t2.exists());
     assert!(f.lib.trash_dir().join("keep.txt").exists());
     assert_eq!(search(&f.lib, q), ["a_2"]);
@@ -444,4 +457,145 @@ fn watcher_follows_changes_made_outside_the_app() {
         lib.counts().unwrap().trash == 0
     });
     drop(f.dir);
+}
+
+#[test]
+fn a_capture_dropped_into_the_trash_by_another_program_is_not_purged_at_once() {
+    let f = Fixture::new();
+    let [a, ..] = sample(&f);
+    f.lib.sync().unwrap();
+    // Explorer keeps the old modification time when it moves a file.
+    let now = SystemTime::now();
+    set_mtime(&a, now - Duration::from_hours(90 * 24));
+    std::fs::create_dir_all(f.lib.trash_dir()).unwrap();
+    let moved = f.lib.trash_dir().join("a.scln");
+    std::fs::rename(&a, &moved).unwrap();
+    f.lib.sync().unwrap();
+    assert_eq!(f.lib.purge_trash(now).unwrap(), 0);
+    assert!(moved.exists());
+}
+
+#[test]
+fn trashing_is_undone_when_the_trash_time_cannot_be_stamped() {
+    let f = Fixture::new();
+    let [a, ..] = sample(&f);
+    f.lib.sync().unwrap();
+    let mut perms = std::fs::metadata(&a).unwrap().permissions();
+    perms.set_readonly(true);
+    std::fs::set_permissions(&a, perms).unwrap();
+    assert!(f.lib.move_to_trash(&a).is_err());
+    assert!(a.exists(), "the capture is back where it was");
+    assert!(!f.lib.trash_dir().join("a.scln").exists());
+    assert_eq!(f.lib.counts().unwrap().trash, 0);
+    assert!(f.lib.entry(&a).unwrap().is_some());
+    let mut perms = std::fs::metadata(&a).unwrap().permissions();
+    #[allow(clippy::permissions_set_readonly_false)] // cleaning up a test file
+    perms.set_readonly(false);
+    std::fs::set_permissions(&a, perms).unwrap();
+}
+
+#[test]
+fn concurrent_refreshes_never_keep_an_older_read() {
+    let f = Fixture::new();
+    let root = f.root();
+    let path = capture(&root, "race", "App", "v0", "2026-12-19T11:00:00Z", &[]);
+    let lib = Arc::new(f.lib);
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let readers: Vec<_> = (0..3)
+        .map(|_| {
+            let (lib, stop, path) = (Arc::clone(&lib), Arc::clone(&stop), path.clone());
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::SeqCst) {
+                    lib.refresh_path(&path).unwrap();
+                }
+            })
+        })
+        .collect();
+    for v in 1..=20 {
+        let c = contents("App", &format!("v{v}"), "2026-12-19T11:00:00Z", &[]);
+        sc_format::save(&path, &c, &c.base).unwrap();
+        lib.refresh_path(&path).unwrap();
+    }
+    stop.store(true, Ordering::SeqCst);
+    for r in readers {
+        r.join().unwrap();
+    }
+    assert_eq!(lib.entry(&path).unwrap().unwrap().window_title, "v20");
+    drop(f.dir);
+}
+
+#[test]
+fn sync_removes_only_our_stale_leftovers() {
+    let f = Fixture::new();
+    sample(&f);
+    let root = f.root();
+    let old = SystemTime::now() - Duration::from_hours(1);
+    let stale_tmp = root.join(".cap.123-4.scln.part");
+    let stale_empty = root.join("reserved.scln");
+    let fresh_empty = root.join("fresh.scln");
+    let not_ours = root.join(".notes.part");
+    for p in [&stale_tmp, &stale_empty, &fresh_empty, &not_ours] {
+        std::fs::write(p, b"").unwrap();
+    }
+    std::fs::write(&stale_tmp, b"partial").unwrap();
+    for p in [&stale_tmp, &stale_empty, &not_ours] {
+        set_mtime(p, old);
+    }
+    f.lib.sync().unwrap();
+    assert!(!stale_tmp.exists() && !stale_empty.exists());
+    assert!(fresh_empty.exists(), "a save may be in progress");
+    assert!(not_ours.exists(), "not our naming scheme");
+    assert_eq!(f.lib.counts().unwrap().all, 3);
+}
+
+#[cfg(windows)]
+#[test]
+fn paths_match_case_insensitively_on_windows() {
+    let f = Fixture::new();
+    let [a, ..] = sample(&f);
+    f.lib.sync().unwrap();
+    let upper = PathBuf::from(a.to_string_lossy().to_uppercase());
+    assert!(same_path(&a, &upper));
+    let e = f.lib.entry(&upper).unwrap().unwrap();
+    assert_eq!(e.path, a, "the path keeps the file system's spelling");
+    // Refreshing under another spelling updates the same row.
+    f.lib.refresh_path(&upper).unwrap();
+    assert_eq!(f.lib.counts().unwrap().all, 3);
+}
+
+/// Index, search and count timings with 5000 captures.
+#[test]
+#[ignore = "manual: prints timings; run with --nocapture"]
+fn five_thousand_captures() {
+    let f = Fixture::new();
+    let root = f.root();
+    let first = capture(
+        &root,
+        "c0",
+        "Edge",
+        "Page 0",
+        "2026-12-19T11:00:00Z",
+        &["a", "b"],
+    );
+    for i in 1..5000 {
+        std::fs::copy(&first, root.join(format!("c{i}.scln"))).unwrap();
+    }
+    let t = Instant::now();
+    assert_eq!(f.lib.sync().unwrap().indexed, 5000);
+    println!("sync 5000: {:?}", t.elapsed());
+    let t = Instant::now();
+    assert_eq!(f.lib.search(&Query::default()).unwrap().len(), 5000);
+    println!("search all: {:?}", t.elapsed());
+    let t = Instant::now();
+    f.lib.search(&text("page edge")).unwrap();
+    println!("text search: {:?}", t.elapsed());
+    let t = Instant::now();
+    f.lib.counts().unwrap();
+    println!("counts: {:?}", t.elapsed());
+    let t = Instant::now();
+    f.lib.entry(&first).unwrap().unwrap();
+    println!("entry: {:?}", t.elapsed());
+    let t = Instant::now();
+    assert_eq!(f.lib.sync().unwrap().unchanged, 5000);
+    println!("sync unchanged: {:?}", t.elapsed());
 }

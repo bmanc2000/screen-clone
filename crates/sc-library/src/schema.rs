@@ -31,6 +31,38 @@ const MIGRATIONS: &[&str] = &[
         PRIMARY KEY (capture_id, tag_key)
     );
     CREATE INDEX tags_by_key ON tags (tag_key);",
+    // 1 → 2: case-insensitive path keys and the time a capture was trashed. The index is a
+    // cache of the files, so the tables are recreated and the next sync fills them.
+    "DROP TABLE tags;
+    DROP TABLE captures;
+    CREATE TABLE captures (
+        id INTEGER PRIMARY KEY,
+        path_key TEXT NOT NULL UNIQUE,
+        rel_path TEXT NOT NULL,
+        name TEXT NOT NULL,
+        in_trash INTEGER NOT NULL,
+        trashed_at INTEGER,
+        captured_at INTEGER NOT NULL,
+        app TEXT NOT NULL,
+        window_title TEXT NOT NULL,
+        url TEXT,
+        width INTEGER NOT NULL,
+        height INTEGER NOT NULL,
+        annotations INTEGER NOT NULL,
+        favorite INTEGER NOT NULL,
+        file_size INTEGER NOT NULL,
+        modified_ns INTEGER NOT NULL,
+        search TEXT NOT NULL
+    );
+    CREATE INDEX captures_by_time ON captures (in_trash, captured_at);
+    CREATE TABLE tags (
+        capture_id INTEGER NOT NULL REFERENCES captures (id) ON DELETE CASCADE,
+        position INTEGER NOT NULL,
+        tag TEXT NOT NULL,
+        tag_key TEXT NOT NULL,
+        PRIMARY KEY (capture_id, tag_key)
+    );
+    CREATE INDEX tags_by_key ON tags (tag_key);",
 ];
 
 /// The schema version this build writes.

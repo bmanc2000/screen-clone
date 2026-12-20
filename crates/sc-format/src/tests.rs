@@ -439,3 +439,40 @@ fn metadata_updates_keep_every_other_entry() {
     assert!(update_metadata(&path, |m| m.favorite = false).is_err());
     assert_eq!(std::fs::read(&path).unwrap(), b"garbage");
 }
+
+#[test]
+fn the_total_decompressed_size_is_bounded() {
+    // Many entries each within their own limit, but together over the archive's budget: a
+    // small budget stands in for the real 1 GiB one.
+    let good = archive(&contents());
+    let mut a = Archive::new(Cursor::new(good.clone())).unwrap();
+    a.budget = 64;
+    assert!(matches!(
+        read_archive(a),
+        Err(FormatError::TooLargeInTotal(_))
+    ));
+    // The budget covers what a full read needs with room to spare.
+    let mut a = Archive::new(Cursor::new(good)).unwrap();
+    let before = a.budget;
+    a.manifest().unwrap();
+    a.document().unwrap();
+    assert!(before - a.budget < 64 * 1024);
+}
+
+#[test]
+fn oversized_assets_are_rejected() {
+    let mut c = contents();
+    let big = vec![0_u8; usize::try_from(MAX_ASSET_BYTES).unwrap() + 1];
+    let hash = c.add_asset(big);
+    c.document.objects.push(Object::new(ObjectKind::Image {
+        rect: Rect::new(0.0, 0.0, 1.0, 1.0),
+        asset: hash,
+    }));
+    let bytes = write_to(Cursor::new(Vec::new()), &c, &c.base)
+        .unwrap()
+        .into_inner();
+    assert!(matches!(
+        read_from(Cursor::new(bytes)),
+        Err(FormatError::TooLarge { .. })
+    ));
+}

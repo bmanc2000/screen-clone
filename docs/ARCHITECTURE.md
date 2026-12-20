@@ -109,9 +109,19 @@ assets/<sha256>.png   cursor and any other bitmap object
   index from a newer build is dropped and rebuilt.
 - Search matches every word, case-insensitively (Unicode lower-casing in Rust, then `instr`,
   so no wildcards), against the file name, window title, app, URL and tags.
-- Trash is the `Trash` subfolder. Moving a capture there sets its modification time to now;
-  captures whose time is over 30 days old are purged at start-up. Restoring never overwrites
-  a newer capture with the same name (it gets a `_2` suffix).
+- Trash is the `Trash` subfolder. Moving a capture there records the time in the index and
+  sets the file's modification time to now (the move is undone if that fails); a capture is
+  purged at start-up only when both are over 30 days old, so a file dropped into the trash by
+  Explorer, a future time or a skewed clock never purges early. Restoring never overwrites a
+  newer capture with the same name (it gets a `_2` suffix).
+- Index keys are case-insensitive on Windows. Explicit refreshes (watcher, app) always re-read
+  the file and are serialised, so an older read never overwrites a newer one; only the
+  start-up sync skips files by size and modification time. The start-up sync also deletes our
+  own stale temp files (`.<stem>.<pid>-<n>.<ext>.part`) and empty name reservations older than
+  a minute. Watcher batches are applied after 300 ms of quiet or 2 s at most, and more than
+  256 paths become a full sync.
+- Archives decompress at most 1 GiB in total; assets at most 32 MiB and thumbnails 16 MiB
+  each. Thumbnails larger than 320 × 2048 are refused before decoding.
 
 ## UI
 

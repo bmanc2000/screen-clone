@@ -53,6 +53,27 @@ pub fn is_temp_name(name: &str) -> bool {
             .is_some_and(|e| e.eq_ignore_ascii_case("part"))
 }
 
+/// True only for names exactly of [`create_temp`]'s form, `.<stem>.<pid>-<n>.<ext>.part`, so
+/// a clean-up of stale temporary files never touches anything else.
+pub fn is_own_temp_name(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix('.').and_then(|r| r.strip_suffix(".part")) else {
+        return false;
+    };
+    // Drop `.<ext>`, then expect `<stem>.<pid>-<n>`.
+    let Some((rest, ext)) = rest.rsplit_once('.') else {
+        return false;
+    };
+    let Some((stem, counter)) = rest.rsplit_once('.') else {
+        return false;
+    };
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    !ext.is_empty()
+        && !stem.is_empty()
+        && counter
+            .split_once('-')
+            .is_some_and(|(pid, n)| digits(pid) && digits(n))
+}
+
 /// A new temporary file in `dir` with a name no other save is using:
 /// `.<stem>.<pid>-<n>.<ext>.part`. It is marked hidden on Windows (a leading dot alone does not
 /// hide files there).
@@ -258,8 +279,19 @@ mod tests {
     fn temp_names_are_recognised() {
         let dir = tempfile::tempdir().unwrap();
         let (p, _f) = create_temp(dir.path(), "a", "scln").unwrap();
-        assert!(is_temp_name(p.file_name().unwrap().to_str().unwrap()));
+        let name = p.file_name().unwrap().to_str().unwrap();
+        assert!(is_temp_name(name) && is_own_temp_name(name), "{name}");
         assert!(!is_temp_name("a.scln"));
+        for other in [
+            ".x.part",
+            ".a.b.part",
+            ".a.1-x.png.part",
+            "a.1-2.png.part",
+            ".a.1-2.part",
+        ] {
+            assert!(!is_own_temp_name(other), "{other}");
+        }
+        assert!(is_own_temp_name(".2026-12-19_10-00-00.123-4.scln.part"));
     }
 
     /// A target held open without delete sharing (as an indexer might) cannot be replaced

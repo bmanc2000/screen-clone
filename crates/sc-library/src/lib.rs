@@ -160,6 +160,42 @@ pub struct Library {
     root: PathBuf,
     conn: Mutex<Connection>,
     revision: AtomicU64,
+    /// Held while a path is re-read and written to the index, so two threads (the watcher and
+    /// the app's worker) never write an older read over a newer one.
+    refresh_lock: Mutex<()>,
+}
+
+/// Where a capture sits in the library.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Key {
+    /// `name.scln` or `Trash/name.scln`, as the file system spells it.
+    rel: String,
+    /// `rel` normalised for comparison: lower-cased on Windows, where names ignore case.
+    norm: String,
+    in_trash: bool,
+}
+
+/// `s` as file names compare on this platform.
+fn normalize(s: &str) -> String {
+    if cfg!(windows) {
+        s.to_lowercase()
+    } else {
+        s.to_owned()
+    }
+}
+
+/// True when `a` and `b` name the same file as far as names go (case-insensitive on
+/// Windows).
+pub fn same_path(a: &Path, b: &Path) -> bool {
+    normalize(&a.to_string_lossy()) == normalize(&b.to_string_lossy())
+}
+
+/// Files the start-up sync may delete (stale temporary files and empty name reservations)
+/// must be at least this old, so a save in progress is never disturbed.
+const STALE_AFTER: Duration = Duration::from_secs(60);
+
+fn unix_secs(t: SystemTime) -> i64 {
+    unix_ns(t).div_euclid(1_000_000_000)
 }
 
 /// Normalises a tag: trimmed, inner whitespace collapsed, at most [`MAX_TAG_CHARS`]. `None`
@@ -221,6 +257,7 @@ impl Library {
             root: root.to_path_buf(),
             conn: Mutex::new(conn),
             revision: AtomicU64::new(1),
+            refresh_lock: Mutex::new(()),
         })
     }
 
@@ -248,21 +285,26 @@ impl Library {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// The index key for `path`: `name.scln` or `Trash/name.scln`. `None` for paths outside
-    /// the library folder and its trash, and for files that are not captures.
-    fn key(&self, path: &Path) -> Option<(String, bool)> {
+    /// The index key for `path`. `None` for paths outside the library folder and its trash,
+    /// and for files that are not captures.
+    fn key(&self, path: &Path) -> Option<Key> {
         let name = path.file_name()?.to_str()?;
         if !is_capture_name(name) {
             return None;
         }
         let parent = path.parent()?;
-        if parent == self.root {
-            Some((name.to_owned(), false))
-        } else if parent == self.trash_dir() {
-            Some((format!("{TRASH_DIR}/{name}"), true))
+        let (rel, in_trash) = if same_path(parent, &self.root) {
+            (name.to_owned(), false)
+        } else if same_path(parent, &self.trash_dir()) {
+            (format!("{TRASH_DIR}/{name}"), true)
         } else {
-            None
-        }
+            return None;
+        };
+        Some(Key {
+            norm: normalize(&rel),
+            rel,
+            in_trash,
+        })
     }
 
     fn path_of(&self, key: &str) -> PathBuf {
@@ -286,18 +328,52 @@ impl Library {
         out
     }
 
+    /// Deletes our own stale leftovers in the library folder and the trash: temporary files
+    /// of an interrupted save, and empty name reservations, once older than a minute.
+    fn clean_leftovers(&self) {
+        let now = SystemTime::now();
+        for dir in [self.root.clone(), self.trash_dir()] {
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for e in entries.flatten() {
+                let Ok(meta) = e.metadata() else { continue };
+                let name = e.file_name().to_string_lossy().into_owned();
+                let ours = sc_format::atomic::is_own_temp_name(&name)
+                    || (is_capture_name(&name) && meta.len() == 0);
+                let stale = meta
+                    .modified()
+                    .ok()
+                    .and_then(|m| now.duration_since(m).ok())
+                    .is_some_and(|age| age >= STALE_AFTER);
+                if meta.is_file() && ours && stale {
+                    match std::fs::remove_file(e.path()) {
+                        Ok(()) => {
+                            tracing::info!(file = %name, "removed a stale leftover");
+                        }
+                        Err(err) => {
+                            tracing::warn!(file = %name, error = %err, "could not remove a stale leftover");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// Brings the index in line with the folder: new and changed files are read, missing ones
-    /// dropped. Unchanged files (same size and modification time) are not opened.
+    /// dropped. Unchanged files (same size and modification time) are not opened. Stale
+    /// leftovers of interrupted saves are removed first.
     ///
     /// # Errors
     /// On database errors; unreadable files are counted in [`SyncReport::failed`].
     pub fn sync(&self) -> Result<SyncReport> {
+        self.clean_leftovers();
         let mut report = SyncReport::default();
         let files = self.scan();
         let mut seen = std::collections::HashSet::new();
         for path in &files {
-            if let Some((key, _)) = self.key(path) {
-                seen.insert(key);
+            if let Some(key) = self.key(path) {
+                seen.insert(key.norm);
             }
             match self.refresh(path)? {
                 Refresh::Indexed => report.indexed += 1,
@@ -306,16 +382,18 @@ impl Library {
                 Refresh::Removed | Refresh::Ignored => {}
             }
         }
-        let keys: Vec<String> = {
+        let rows: Vec<(String, String)> = {
             let conn = self.conn();
-            let mut stmt = conn.prepare("SELECT rel_path FROM captures")?;
-            stmt.query_map([], |r| r.get(0))?
+            let mut stmt = conn.prepare("SELECT path_key, rel_path FROM captures")?;
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
                 .collect::<rusqlite::Result<_>>()?
         };
-        for key in keys.into_iter().filter(|k| !seen.contains(k)) {
-            self.conn()
-                .execute("DELETE FROM captures WHERE rel_path = ?1", [&key])?;
-            report.removed += 1;
+        // Re-check each row not seen in the scan rather than deleting it outright: the watcher
+        // may have indexed a file created after the scan.
+        for (_, rel) in rows.into_iter().filter(|(k, _)| !seen.contains(k)) {
+            if self.refresh(&self.path_of(&rel))? == Refresh::Removed {
+                report.removed += 1;
+            }
         }
         if report.indexed + report.removed > 0 {
             self.bump();
@@ -335,13 +413,13 @@ impl Library {
     }
 
     /// Re-reads one path after it changed: indexes it if it is a capture that exists, drops
-    /// it from the index otherwise. Returns true when the index changed.
+    /// it from the index otherwise. Returns true when the index may have changed.
     ///
     /// # Errors
     /// On database errors.
     pub fn refresh_path(&self, path: &Path) -> Result<bool> {
         let changed = matches!(
-            self.refresh(path)?,
+            self.refresh_with(path, true)?,
             Refresh::Indexed | Refresh::Removed | Refresh::Failed
         );
         if changed {
@@ -351,15 +429,28 @@ impl Library {
     }
 
     fn refresh(&self, path: &Path) -> Result<Refresh> {
-        let Some((key, in_trash)) = self.key(path) else {
+        self.refresh_with(path, false)
+    }
+
+    /// Re-reads `path` into the index. Unless `force`, a file whose size and modification time
+    /// match the index is not opened (file times are only as fine as the system timer, so two
+    /// quick saves can share one; explicit refreshes therefore always read).
+    #[allow(clippy::too_many_lines)] // one read, one upsert
+    fn refresh_with(&self, path: &Path, force: bool) -> Result<Refresh> {
+        let Some(key) = self.key(path) else {
             return Ok(Refresh::Ignored);
         };
+        let _serial = self
+            .refresh_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let in_trash = key.in_trash;
         let meta = match std::fs::metadata(path) {
             Ok(m) if m.is_file() => m,
             _ => {
                 let n = self
                     .conn()
-                    .execute("DELETE FROM captures WHERE rel_path = ?1", [&key])?;
+                    .execute("DELETE FROM captures WHERE path_key = ?1", [&key.norm])?;
                 return Ok(if n > 0 {
                     Refresh::Removed
                 } else {
@@ -369,17 +460,30 @@ impl Library {
         };
         let size = i64::try_from(meta.len()).unwrap_or(i64::MAX);
         let modified = unix_ns(meta.modified().unwrap_or(SystemTime::UNIX_EPOCH));
-        let known: Option<(i64, i64)> = self
+        let known: Option<(i64, i64, String, Option<i64>)> = self
             .conn()
             .query_row(
-                "SELECT file_size, modified_ns FROM captures WHERE rel_path = ?1",
-                [&key],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                "SELECT file_size, modified_ns, rel_path, trashed_at FROM captures
+                 WHERE path_key = ?1",
+                [&key.norm],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .optional()?;
-        if known == Some((size, modified)) {
+        if !force
+            && known
+                .as_ref()
+                .is_some_and(|k| (k.0, k.1) == (size, modified))
+        {
             return Ok(Refresh::Unchanged);
         }
+        // When the capture arrived in the trash: kept from the index if it was already there,
+        // otherwise now (also after a rebuild, which only delays the purge).
+        let trashed_at = in_trash.then(|| {
+            known
+                .as_ref()
+                .and_then(|k| k.3)
+                .unwrap_or_else(|| unix_secs(SystemTime::now()))
+        });
         let summary = match sc_format::read_summary(path) {
             Ok(s) => s,
             Err(e) => {
@@ -389,7 +493,7 @@ impl Library {
                     tracing::warn!(path = %path.display(), error = %e, "skipping unreadable capture");
                 }
                 self.conn()
-                    .execute("DELETE FROM captures WHERE rel_path = ?1", [&key])?;
+                    .execute("DELETE FROM captures WHERE path_key = ?1", [&key.norm])?;
                 return Ok(Refresh::Failed);
             }
         };
@@ -406,15 +510,16 @@ impl Library {
         let tx = conn.transaction()?;
         let id: i64 = tx.query_row(
             "INSERT INTO captures (rel_path, name, in_trash, captured_at, app, window_title, url,
-                width, height, annotations, favorite, file_size, modified_ns, search)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
-             ON CONFLICT (rel_path) DO UPDATE SET name = ?2, in_trash = ?3, captured_at = ?4,
-                app = ?5, window_title = ?6, url = ?7, width = ?8, height = ?9,
-                annotations = ?10, favorite = ?11, file_size = ?12, modified_ns = ?13,
-                search = ?14
+                width, height, annotations, favorite, file_size, modified_ns, search, path_key,
+                trashed_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+             ON CONFLICT (path_key) DO UPDATE SET rel_path = ?1, name = ?2, in_trash = ?3,
+                captured_at = ?4, app = ?5, window_title = ?6, url = ?7, width = ?8,
+                height = ?9, annotations = ?10, favorite = ?11, file_size = ?12,
+                modified_ns = ?13, search = ?14, trashed_at = ?16
              RETURNING id",
             params![
-                key,
+                key.rel,
                 name,
                 in_trash,
                 captured_at,
@@ -428,6 +533,8 @@ impl Library {
                 size,
                 modified,
                 search_text(&name, m),
+                key.norm,
+                trashed_at,
             ],
             |r| r.get(0),
         )?;
@@ -456,6 +563,12 @@ impl Library {
     /// # Errors
     /// On database errors.
     pub fn search(&self, q: &Query) -> Result<Vec<Entry>> {
+        self.select(q, None)
+    }
+
+    /// [`Library::search`], or only the capture with index key `key` when given.
+    #[allow(clippy::too_many_lines)] // builds one SQL query
+    fn select(&self, q: &Query, key: Option<&str>) -> Result<Vec<Entry>> {
         use rusqlite::types::Value;
         let mut sql = String::from(
             "SELECT c.id, c.rel_path, c.name, c.captured_at, c.app, c.window_title, c.url,
@@ -464,10 +577,15 @@ impl Library {
              FROM captures c WHERE 1 = 1",
         );
         let mut args: Vec<Value> = Vec::new();
-        match q.scope {
-            Scope::All => sql.push_str(" AND c.in_trash = 0"),
-            Scope::Favorites => sql.push_str(" AND c.in_trash = 0 AND c.favorite = 1"),
-            Scope::Trash => sql.push_str(" AND c.in_trash = 1"),
+        if let Some(k) = key {
+            args.push(Value::Text(k.to_owned()));
+            let _ = write!(sql, " AND c.path_key = ?{}", args.len());
+        }
+        match (key, q.scope) {
+            (Some(_), _) => {}
+            (None, Scope::All) => sql.push_str(" AND c.in_trash = 0"),
+            (None, Scope::Favorites) => sql.push_str(" AND c.in_trash = 0 AND c.favorite = 1"),
+            (None, Scope::Trash) => sql.push_str(" AND c.in_trash = 1"),
         }
         for word in q.text.to_lowercase().split_whitespace() {
             args.push(Value::Text(word.to_owned()));
@@ -526,16 +644,33 @@ impl Library {
                 },
             ))
         })?;
-        let mut tag_stmt =
-            conn.prepare_cached("SELECT tag FROM tags WHERE capture_id = ?1 ORDER BY position")?;
+        let mut ids = Vec::new();
         let mut out = Vec::new();
         for row in rows {
-            let (id, key, mut e) = row?;
-            e.path = self.path_of(&key);
-            e.tags = tag_stmt
-                .query_map([id], |r| r.get(0))?
-                .collect::<rusqlite::Result<_>>()?;
+            let (id, rel, mut e) = row?;
+            e.path = self.path_of(&rel);
+            ids.push(id);
             out.push(e);
+        }
+        // Tags in a few batched queries rather than one per capture.
+        let mut tags: std::collections::HashMap<i64, Vec<String>> =
+            std::collections::HashMap::new();
+        for chunk in ids.chunks(500) {
+            let marks = vec!["?"; chunk.len()].join(",");
+            let mut stmt = conn.prepare(&format!(
+                "SELECT capture_id, tag FROM tags WHERE capture_id IN ({marks})
+                 ORDER BY capture_id, position"
+            ))?;
+            let rows = stmt.query_map(rusqlite::params_from_iter(chunk), |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+            })?;
+            for row in rows {
+                let (id, tag) = row?;
+                tags.entry(id).or_default().push(tag);
+            }
+        }
+        for (id, e) in ids.iter().zip(&mut out) {
+            e.tags = tags.remove(id).unwrap_or_default();
         }
         Ok(out)
     }
@@ -545,17 +680,10 @@ impl Library {
     /// # Errors
     /// On database errors.
     pub fn entry(&self, path: &Path) -> Result<Option<Entry>> {
-        let Some((key, in_trash)) = self.key(path) else {
+        let Some(key) = self.key(path) else {
             return Ok(None);
         };
-        let scope = if in_trash { Scope::Trash } else { Scope::All };
-        Ok(self
-            .search(&Query {
-                scope,
-                ..Query::default()
-            })?
-            .into_iter()
-            .find(|e| self.key(&e.path).is_some_and(|(k, _)| k == key)))
+        Ok(self.select(&Query::default(), Some(&key.norm))?.pop())
     }
 
     /// Counts for the sidebar.
@@ -593,7 +721,7 @@ impl Library {
         })
     }
 
-    fn require_key(&self, path: &Path) -> Result<(String, bool)> {
+    fn require_key(&self, path: &Path) -> Result<Key> {
         self.key(path)
             .ok_or_else(|| LibraryError::NotInLibrary(path.to_path_buf()))
     }
@@ -654,13 +782,15 @@ impl Library {
         Ok(dest)
     }
 
-    /// Moves a capture into the trash and returns its new path. Its modification time is set to
-    /// now, which is when the 30 days start.
+    /// Moves a capture into the trash and returns its new path. The index records when, and
+    /// the file's modification time is set to now as well, so the 30 days also survive an
+    /// index rebuild. If the time cannot be stamped the move is undone: an old modification
+    /// time would get the capture purged at the next start.
     ///
     /// # Errors
-    /// When the capture is not in the library folder or cannot be moved.
+    /// When the capture is not in the library folder, or cannot be moved or stamped.
     pub fn move_to_trash(&self, path: &Path) -> Result<PathBuf> {
-        if self.require_key(path)?.1 {
+        if self.require_key(path)?.in_trash {
             return Ok(path.to_path_buf());
         }
         let dest = self.move_to(path, &self.trash_dir())?;
@@ -669,9 +799,20 @@ impl Library {
             .open(&dest)
             .and_then(|f| f.set_modified(SystemTime::now()));
         if let Err(e) = touched {
-            tracing::warn!(path = %dest.display(), error = %e, "could not stamp the trash time");
+            tracing::warn!(path = %dest.display(), error = %e, "could not stamp the trash time; moving it back");
+            match self.move_to(&dest, &self.root.clone()) {
+                Ok(back) => {
+                    self.refresh_with(&back, true)?;
+                }
+                Err(undo) => {
+                    tracing::error!(path = %dest.display(), error = %undo, "could not move it back");
+                    self.refresh_with(&dest, true)?;
+                }
+            }
+            self.bump();
+            return Err(io_err(&dest)(e));
         }
-        self.refresh(&dest)?;
+        self.refresh_with(&dest, true)?;
         self.bump();
         Ok(dest)
     }
@@ -681,17 +822,19 @@ impl Library {
     /// # Errors
     /// When the capture is not in the trash or cannot be moved.
     pub fn restore(&self, path: &Path) -> Result<PathBuf> {
-        if !self.require_key(path)?.1 {
+        if !self.require_key(path)?.in_trash {
             return Ok(path.to_path_buf());
         }
         let dest = self.move_to(path, &self.root.clone())?;
-        self.refresh(&dest)?;
+        self.refresh_with(&dest, true)?;
         self.bump();
         Ok(dest)
     }
 
-    /// Deletes captures that have been in the trash for more than [`TRASH_DAYS`] days (by
-    /// their modification time, set when they were trashed). Returns how many were deleted.
+    /// Deletes captures that have been in the trash for more than [`TRASH_DAYS`] days: both the
+    /// time the index recorded and the file's modification time (stamped when it was trashed)
+    /// must be that old, so a skewed clock, a future time or a file dropped into the trash by
+    /// another program never purges early. Returns how many were deleted.
     ///
     /// # Errors
     /// On database errors; files that cannot be deleted are logged and skipped.
@@ -705,14 +848,28 @@ impl Library {
         let mut purged = 0;
         for e in entries.flatten() {
             let path = e.path();
-            if self.key(&path).is_none() {
+            let Some(key) = self.key(&path) else {
                 continue;
-            }
-            let old = e
+            };
+            let old_file = e
                 .metadata()
                 .and_then(|m| m.modified())
                 .is_ok_and(|t| t < cutoff);
-            if !old {
+            if !old_file {
+                continue;
+            }
+            // Make sure the index knows the file (a new one counts as trashed now).
+            self.refresh(&path)?;
+            let trashed_at: Option<i64> = self
+                .conn()
+                .query_row(
+                    "SELECT trashed_at FROM captures WHERE path_key = ?1",
+                    [&key.norm],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .flatten();
+            if trashed_at.is_none_or(|t| t >= unix_secs(cutoff)) {
                 continue;
             }
             match std::fs::remove_file(&path) {
