@@ -136,6 +136,9 @@ pub struct Done {
     pub saved: Option<Saved>,
     /// For a failed save: the [`Export::seq`] of the export that was not written.
     pub failed_save: Option<u64>,
+    /// For a save that was not written because a newer save of the same document already
+    /// was: its [`Export::seq`]. Nothing is lost, so it is neither saved nor failed.
+    pub superseded_save: Option<u64>,
     pub opened: Option<Opened>,
     /// A capture moved to or from the trash: `(from, to)`.
     pub moved: Option<(PathBuf, PathBuf)>,
@@ -150,17 +153,71 @@ impl Done {
     }
 }
 
+/// How much memory failed saves may hold before new captures are refused; see
+/// [`PendingSaves::is_full`].
+pub const MAX_FAILED_BYTES: u64 = 512 << 20;
+
 /// Saves the app must not lose: documents that are no longer open (replaced by another
 /// capture), and fresh captures whose file could not be written. Each is kept in memory until
 /// it is written; failed ones can be retried. A newer save of the same document (generation)
 /// supersedes an older failed one.
-#[derive(Debug, Default)]
+///
+/// Failed saves are never dropped to save memory. Instead, once they hold more than a limit
+/// ([`MAX_FAILED_BYTES`]), the app refuses to take new captures until they are written, so
+/// memory stays bounded while the library folder cannot be written.
+#[derive(Debug)]
 pub struct PendingSaves {
     waiting: Vec<Export>,
     failed: Vec<Export>,
+    limit: u64,
+}
+
+impl Default for PendingSaves {
+    fn default() -> Self {
+        Self::with_limit(MAX_FAILED_BYTES)
+    }
+}
+
+/// The memory `export` holds: its pixels, its PNG and its assets.
+fn export_bytes(export: &Export) -> u64 {
+    let assets: usize = export.assets.values().map(|a| a.len()).sum();
+    u64::try_from(export.image.as_raw().len() + export.base_png.len() + assets).unwrap_or(u64::MAX)
 }
 
 impl PendingSaves {
+    /// Tracks saves, refusing new captures once failed ones hold more than `limit` bytes.
+    pub fn with_limit(limit: u64) -> Self {
+        Self {
+            waiting: Vec::new(),
+            failed: Vec::new(),
+            limit,
+        }
+    }
+
+    /// The memory the failed saves hold.
+    pub fn failed_bytes(&self) -> u64 {
+        self.failed.iter().map(export_bytes).sum()
+    }
+
+    /// True when failed saves hold more memory than the limit: new captures are refused until
+    /// they are written (see [`PendingSaves::refusal`]).
+    pub fn is_full(&self) -> bool {
+        self.failed_bytes() > self.limit
+    }
+
+    /// Why a capture is refused, when [`PendingSaves::is_full`].
+    pub fn refusal(&self) -> Option<String> {
+        self.is_full().then(|| {
+            format!(
+                "Capture refused: {} capture(s) or earlier edits that could not be saved already \
+                 hold {} MiB of memory. Make the library folder writable and press Retry, then \
+                 capture again.",
+                self.failed.len(),
+                self.failed_bytes() >> 20
+            )
+        })
+    }
+
     /// Remembers `export`, which has been sent, until a [`Done`] reports on it.
     pub fn track(&mut self, export: Export) {
         self.supersede(&export);
@@ -182,6 +239,10 @@ impl PendingSaves {
     /// Updates from a finished job. Returns true when a tracked save just failed (and nothing
     /// newer of the same document is pending).
     pub fn finished(&mut self, done: &Done) -> bool {
+        if let Some(seq) = done.superseded_save {
+            self.waiting.retain(|e| e.seq != seq);
+            self.failed.retain(|e| e.seq != seq);
+        }
         if let Some(s) = &done.saved {
             self.waiting.retain(|e| e.seq != s.seq);
             self.failed
@@ -247,15 +308,18 @@ pub struct Worker {
     /// The library index, if it could be opened.
     pub library: Option<Arc<Library>>,
     /// Files this worker moved (to or from the trash): old path → new path, so a save queued
-    /// before the move still finds its file.
+    /// before the move still finds its file. An entry is dropped once this worker puts
+    /// another file at its old path, and is not followed while a file exists there: that is a
+    /// different file, whose saves must stay its own.
     pub moves: Arc<Mutex<HashMap<PathBuf, PathBuf>>>,
     /// Files this worker created for a document (by editor generation): for one that had no
     /// file, whose file had gone, or whose file had changed under it. Later saves of the same
     /// document go there instead of making another new file.
     pub created: Arc<Mutex<HashMap<u64, PathBuf>>>,
-    /// The annotations version this worker last wrote for each document (by generation), so a
-    /// save queued before the previous one reported back is not mistaken for a stale one.
-    pub written: Arc<Mutex<HashMap<u64, String>>>,
+    /// The [`Export::seq`] and annotations version this worker last wrote for each document
+    /// (by generation), so a save queued before the previous one reported back is not mistaken
+    /// for a stale one, and an older save that arrives after a newer one is skipped.
+    pub written: Arc<Mutex<HashMap<u64, (u64, String)>>>,
 }
 
 impl Worker {
@@ -356,7 +420,17 @@ impl Worker {
             Job::Capture(job) => self.capture(job),
             Job::Shutdown => Done::default(),
             Job::Save(export) => match self.save_document(&export) {
-                Ok((path, version, note)) => {
+                Ok(None) => {
+                    tracing::info!(name = %export.name, seq = export.seq, "skipped a save older than one already written");
+                    Done {
+                        superseded_save: Some(export.seq),
+                        ..Done::message(format!(
+                            "Skipped an older save of {}: newer edits are already saved",
+                            export.name
+                        ))
+                    }
+                }
+                Ok(Some((path, version, note))) => {
                     tracing::info!(path = %path.display(), "document saved");
                     Done {
                         message: note.unwrap_or_else(|| format!("Saved {}", path.display())),
@@ -484,6 +558,7 @@ impl Worker {
         let path = match saved {
             Ok(p) => {
                 tracing::info!(path = %p.display(), "capture saved");
+                self.forget_moves_from(&p);
                 self.reindex(&p);
                 notes.push(format!("saved {}", p.display()));
                 Some(p)
@@ -509,11 +584,15 @@ impl Worker {
         }
     }
 
-    /// Where a file this worker moved is now (following several moves), or `path` itself.
+    /// Where a file this worker moved is now (following several moves), or `path` itself. A
+    /// move is not followed while a file exists at its old path: that is another file.
     fn resolve(&self, path: &Path) -> PathBuf {
         let moves = self.moves.lock().unwrap_or_else(PoisonError::into_inner);
         let mut p = path.to_path_buf();
         for _ in 0..16 {
+            if p.exists() {
+                break;
+            }
             match moves
                 .iter()
                 .find(|(from, _)| sc_library::same_path(from, &p))
@@ -523,6 +602,15 @@ impl Worker {
             }
         }
         p
+    }
+
+    /// A file now exists at `path` that this worker put there: moves from `path` no longer
+    /// describe the file at it.
+    fn forget_moves_from(&self, path: &Path) {
+        self.moves
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|from, _| !sc_library::same_path(from, path));
     }
 
     /// Reads the library-owned metadata (tags, favourite) and the annotations version of the
@@ -562,8 +650,14 @@ impl Worker {
     /// than silently recreating it), or when the annotations in the file are no longer the
     /// ones this document was opened from or last saved as (a stale save must not replace
     /// newer edits). Returns the path, the version written and, for those cases, a message.
-    fn save_document(&self, export: &Export) -> Result<(PathBuf, String, Option<String>)> {
-        let flat = flatten(export, &self.fonts)?;
+    ///
+    /// Returns `None`, writing nothing, when this worker already wrote a newer save
+    /// ([`Export::seq`]) of the same document into that file and the file still holds it: the
+    /// older save would replace newer edits, and saving it as another capture would bring back
+    /// what the user since changed or removed. The app drops an older failed save once a newer
+    /// one is written ([`PendingSaves::finished`]); this covers one sent before that was known
+    /// (Retry pressed while the newer save was queued).
+    fn save_document(&self, export: &Export) -> Result<Option<(PathBuf, String, Option<String>)>> {
         let mut contents = Contents {
             document: export.doc.clone(),
             base: Arc::clone(&export.image),
@@ -572,19 +666,30 @@ impl Worker {
         };
         let version = sc_format::document_version(&contents.document)?;
         let target = self.target(export);
+        let written = self
+            .written
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&export.generation)
+            .cloned();
         let mut note = None;
         let replace = match &target {
             Some(path) if path.exists() => {
                 // An unreadable file is not overwritten with the editor's possibly stale
                 // tags: the save fails and is kept for retry.
                 let current = Self::current_file(path)?;
+                let holds_written = |newer: bool| {
+                    written.as_ref().is_some_and(|(seq, v)| {
+                        *v == current.version && (*seq > export.seq) == newer
+                    })
+                };
+                if holds_written(true) {
+                    return Ok(None);
+                }
+                // What this worker last wrote for the document counts as its own only for a
+                // save at least as new.
                 let ours = export.version.as_deref() == Some(current.version.as_str())
-                    || self
-                        .written
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .get(&export.generation)
-                        == Some(&current.version);
+                    || holds_written(false);
                 if ours {
                     let m = &mut contents.document.metadata;
                     m.tags = current.document.metadata.tags;
@@ -597,6 +702,7 @@ impl Worker {
             }
             _ => false,
         };
+        let flat = flatten(export, &self.fonts)?;
         let path = if replace {
             let path = target.expect("checked above");
             sc_format::save(&path, &contents, &flat)
@@ -605,6 +711,7 @@ impl Worker {
         } else {
             let new = sc_format::save_new(self.dir()?, &export.name, &contents, &flat)
                 .context("saving to the library")?;
+            self.forget_moves_from(&new);
             if let Some(old) = &target {
                 let why = if old.exists() {
                     "was changed elsewhere"
@@ -627,9 +734,9 @@ impl Worker {
         self.written
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .insert(export.generation, version.clone());
+            .insert(export.generation, (export.seq, version.clone()));
         self.reindex(&path);
-        Ok((path, version, note))
+        Ok(Some((path, version, note)))
     }
 
     /// A library capture's current render: its `flattened.png`, or, when that cache is
@@ -670,6 +777,7 @@ impl Worker {
             LibraryOp::Restore(p) => lib.restore(p).map(|to| Some((p.clone(), to))),
         };
         if let Ok(Some((from, to))) = &result {
+            self.forget_moves_from(to);
             let mut moves = self.moves.lock().unwrap_or_else(PoisonError::into_inner);
             // Earlier moves that ended at `from` now end at `to`; one that ends where it started
             // (a file moved back) is no longer needed.
@@ -1216,6 +1324,105 @@ mod tests {
         assert_eq!(a, b);
         let other = w.run(Job::Save(export_of(&c, None, 5))).saved.unwrap().path;
         assert_ne!(a, other, "another document gets its own file");
+    }
+
+    #[test]
+    fn an_older_save_sent_after_a_newer_one_is_skipped() {
+        // A fresh capture whose file could not be written (S1, kept for retry), then edits
+        // saved (S3), which create file B; Retry then sends S1 behind S3.
+        let dir = tempfile::tempdir().unwrap();
+        let w = worker(dir.path());
+        let job = capture_job();
+        let c = Contents::new(job.doc, job.image).unwrap();
+        let s1 = Export {
+            seq: 1,
+            ..export_of(&c, None, 5)
+        };
+        let mut s3 = Export {
+            seq: 3,
+            ..export_of(&c, None, 5)
+        };
+        s3.doc.objects.push(highlight(1.0));
+        let b = w.run(Job::Save(s3.clone())).saved.unwrap().path;
+        let done = w.run(Job::Save(s1));
+        assert!(done.saved.is_none() && done.failed_save.is_none());
+        assert_eq!(done.superseded_save, Some(1), "{}", done.message);
+        assert_eq!(
+            sc_format::read(&b).unwrap().document.objects,
+            s3.doc.objects,
+            "B keeps the newer edits"
+        );
+        assert_eq!(
+            scln_files(w.dir.as_ref().unwrap()),
+            std::slice::from_ref(&b)
+        );
+        // A newer save still replaces B.
+        let mut s4 = Export { seq: 4, ..s3 };
+        s4.doc.objects.push(highlight(3.0));
+        assert_eq!(w.run(Job::Save(s4.clone())).saved.unwrap().path, b);
+        assert_eq!(sc_format::read(&b).unwrap().document.objects.len(), 2);
+    }
+
+    #[test]
+    fn a_move_never_redirects_saves_of_another_file_at_its_old_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let w = worker(dir.path());
+        let a = w
+            .run(Job::Capture(capture_job()))
+            .opened
+            .unwrap()
+            .path
+            .unwrap();
+        let trashed = w
+            .run(Job::Library(LibraryOp::Trash(a.clone())))
+            .moved
+            .unwrap()
+            .1;
+        // A new capture takes the free name, then the old one is restored beside it.
+        let x = w.run(Job::Capture(capture_job())).opened.unwrap();
+        assert_eq!(x.path.as_ref(), Some(&a));
+        let restored = w
+            .run(Job::Library(LibraryOp::Restore(trashed)))
+            .moved
+            .unwrap()
+            .1;
+        assert!(!sc_library::same_path(&restored, &a));
+        let before = std::fs::read(&restored).unwrap();
+        let mut e = export_opened(&x, 7);
+        e.doc.objects.push(highlight(1.0));
+        let done = w.run(Job::Save(e.clone()));
+        assert_eq!(done.saved.unwrap().path, a, "{}", done.message);
+        assert_eq!(sc_format::read(&a).unwrap().document.objects, e.doc.objects);
+        assert_eq!(std::fs::read(&restored).unwrap(), before);
+        assert_eq!(scln_files(w.dir.as_ref().unwrap()).len(), 2);
+    }
+
+    #[test]
+    fn new_captures_are_refused_while_failed_saves_hold_too_much_memory() {
+        let job = capture_job();
+        let c = Contents::new(job.doc, job.image).unwrap();
+        let one = export_bytes(&export_of(&c, None, 1));
+        let mut p = PendingSaves::with_limit(2 * one);
+        for generation in 1..=3 {
+            assert!(!p.is_full());
+            assert!(p.refusal().is_none());
+            p.track_failed(export_of(&c, None, generation));
+        }
+        // Over the limit: nothing is dropped, but new captures are refused with a reason.
+        assert!(p.is_full());
+        assert_eq!(p.failed_count(), 3);
+        assert_eq!(p.failed_bytes(), 3 * one);
+        let why = p.refusal().unwrap();
+        assert!(
+            why.contains("Capture refused") && why.contains("Retry"),
+            "{why}"
+        );
+        // Once they are written, captures are taken again.
+        for e in p.retry() {
+            p.finished(&saved(&c, e.generation, e.seq));
+        }
+        assert!(!p.is_full() && p.is_empty());
+        assert_eq!(PendingSaves::default().limit, MAX_FAILED_BYTES);
     }
 
     #[test]

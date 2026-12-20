@@ -76,7 +76,7 @@ fn main() -> Result<()> {
             }
             // `screen-clone --capture` opens the overlay straight away, like pressing the hotkey.
             if args.capture {
-                app.open_overlay();
+                app.open_overlay(&cc.egui_ctx);
             }
             Ok(Box::new(app))
         }),
@@ -331,7 +331,21 @@ impl App {
         })
     }
 
-    fn snapshot(&self) -> Option<Snapshot> {
+    /// Freezes the screen for a capture, unless failed saves already hold too much memory
+    /// (see [`output::PendingSaves::is_full`]): then the capture is refused and the editor
+    /// shows why, so nothing already captured is ever dropped.
+    fn snapshot(&mut self, ctx: &egui::Context) -> Option<Snapshot> {
+        if let Some(why) = self.pending.refusal() {
+            tracing::error!(
+                failed = self.pending.failed_count(),
+                bytes = self.pending.failed_bytes(),
+                "capture refused: too many unsaved captures in memory"
+            );
+            self.editor.set_alert(Some(why.clone()));
+            self.set_status(&why);
+            show_window(ctx);
+            return None;
+        }
         let started = Instant::now();
         match self.backend.snapshot() {
             Ok(s) => {
@@ -357,17 +371,17 @@ impl App {
             return;
         }
         match action {
-            Action::Capture => self.open_overlay(),
+            Action::Capture => self.open_overlay(ctx),
             Action::RepeatLastRegion => match self.last_region {
                 Some(r) => {
-                    if let Some(s) = self.snapshot() {
+                    if let Some(s) = self.snapshot(ctx) {
                         self.finish(ctx, &s, r, self.include_cursor);
                     }
                 }
                 None => self.set_status("No region captured yet"),
             },
             Action::CaptureActiveWindow => {
-                if let Some(s) = self.snapshot() {
+                if let Some(s) = self.snapshot(ctx) {
                     match s.focused_window().map(|w| w.rect) {
                         Some(r) => self.finish(ctx, &s, r, self.include_cursor),
                         None => self.set_status("No active window to capture"),
@@ -378,10 +392,10 @@ impl App {
         }
     }
 
-    fn open_overlay(&mut self) {
+    fn open_overlay(&mut self, ctx: &egui::Context) {
         self.delayed_capture = None;
         self.cancel_delay_item.set_enabled(false);
-        if let Some(s) = self.snapshot() {
+        if let Some(s) = self.snapshot(ctx) {
             self.session += 1;
             self.overlay = Some(Overlay::new(
                 s,
@@ -740,7 +754,7 @@ impl eframe::App for App {
             let now = Instant::now();
             if now >= at {
                 self.cancel_delay_item.set_enabled(false);
-                self.open_overlay();
+                self.open_overlay(ctx);
                 self.end_capture_exclusion();
                 if self.overlay.is_none() && std::mem::take(&mut self.restore_editor) {
                     show_window(ctx);
@@ -1011,6 +1025,59 @@ mod tests {
             image,
             stem: "cap".into(),
         })
+    }
+
+    #[test]
+    fn retrying_a_failed_capture_after_newer_edits_were_saved_keeps_the_edits() {
+        let tmp = tempfile::tempdir().unwrap();
+        let blocked = tmp.path().join("not-a-folder");
+        std::fs::write(&blocked, b"").unwrap();
+        let ctx = egui::Context::default();
+        let mut editor = Editor::new(FontBook::bundled());
+        let mut pending = output::PendingSaves::default();
+        // S1: the pristine capture, not written, kept for retry.
+        let opened = worker(&blocked, &tmp.path().join("db1"))
+            .run(capture())
+            .opened
+            .unwrap();
+        assert!(switch_document(&mut editor, &mut pending, &ctx, opened).is_none());
+        assert_eq!(pending.failed_count(), 1);
+        // The folder works again; S3, the edited capture, is saved and creates file B.
+        let ok_root = tmp.path().join("lib");
+        std::fs::create_dir_all(&ok_root).unwrap();
+        let working = worker(&ok_root, &tmp.path().join("db2"));
+        let mut s3 = editor.export().unwrap();
+        s3.doc
+            .objects
+            .push(sc_core::Object::new(sc_core::ObjectKind::Highlight {
+                rect: sc_core::Rect::new(0.0, 0.0, 2.0, 2.0),
+            }));
+        let done3 = working.run(output::Job::Save(s3.clone()));
+        let b = done3.saved.as_ref().unwrap().path.clone();
+        // Retry is pressed before S3's result reaches the app: S1 runs after S3.
+        let again = pending.retry();
+        assert_eq!(again.len(), 1);
+        let done1 = working.run(output::Job::Save(again.into_iter().next().unwrap()));
+        assert!(done1.saved.is_none(), "{}", done1.message);
+        assert_eq!(
+            sc_format::read(&b).unwrap().document.objects,
+            s3.doc.objects,
+            "B keeps S3's edits"
+        );
+        assert!(!pending.finished(&done3));
+        assert!(!pending.finished(&done1));
+        assert!(pending.is_empty(), "nothing left to retry");
+        let files = std::fs::read_dir(&ok_root)
+            .unwrap()
+            .filter(|e| {
+                e.as_ref()
+                    .unwrap()
+                    .path()
+                    .extension()
+                    .is_some_and(|x| x == "scln")
+            })
+            .count();
+        assert_eq!(files, 1);
     }
 
     #[test]

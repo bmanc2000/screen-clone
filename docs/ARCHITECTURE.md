@@ -97,18 +97,22 @@ assets/<sha256>.png   cursor and any other bitmap object
   version it opened or last saved; a save into an existing file only replaces it when the file
   still holds that version (or the one this app last wrote for the same open document), and
   otherwise writes the edits as a new capture, so a late or retried save never replaces newer
-  edits. A document whose file was deleted is likewise saved once as a new capture, and its
-  later saves go to that file.
+  edits. A save older (by export sequence) than one already written for the same open
+  document, into a file that still holds it, is skipped. A document whose file was deleted is
+  likewise saved once as a new capture, and its later saves go to that file.
 - Only assets referenced by Image objects are written, so a deleted object's bitmap goes with
   it; while the document holds objects of unknown types (which may refer to assets this build
   cannot see) every asset in the file is read and written back. Each is checked against its
-  SHA-256 name on write and read, and the same bitmap is stored once.
+  SHA-256 name on write and read, and the same bitmap is stored once. Those unreferenced
+  assets are read last (after every part this build needs); one that is unreadable, over a
+  limit or does not match its hash is skipped with a warning, not fatal.
 - Reading never trusts the archive: at most 4096 entries; names with `..`, a root, a drive or a
   backslash reject the file; JSON entries are read through a 32 MiB limit and images through
   512 MiB whatever their headers say. A PNG's header is read before it is decoded: `base.png`
-  must match the canvas, and decoding may allocate only what the declared size needs as 8-bit
-  RGBA plus 16 MiB (and never more than 2 GiB, at most 32768 px per side), so 16-bit PNGs,
-  which the app never writes, are refused.
+  must match the canvas and `flattened.png` must fit within it (otherwise Copy and Export
+  render the document instead); anything but 8-bit RGBA, which is all the app writes, is
+  refused; and decoding may allocate only what the declared size needs plus 16 MiB (never more
+  than 2 GiB, at most 32768 px per side).
 
 ## Library
 
@@ -205,3 +209,7 @@ assets/<sha256>.png   cursor and any other bitmap object
 | 2026-12-19 | A capture that could not be written is kept as a failed save for Retry and quit | It has no edits, so the "unsaved edits" path would drop it |
 | 2026-12-19 | Index path keys upper-case each BMP character (schema v3), compared component-wise in safe Rust | Matches NTFS name rules closer than lower-casing; the volume's exact upcase table needs Win32 calls, kept out of `sc-library` |
 | 2026-12-19 | Stale leftovers are deleted only at start-up | A sync mid-session (watcher overflow) must never touch files a save may be using |
+| 2026-12-19 | An older save of a document arriving after a newer one was written is skipped, not saved as a new capture | The newer save is the user's latest state of the same document; a copy would bring back what they removed. The app already drops such failed saves once the newer one reports back |
+| 2026-12-19 | The worker's move map is not followed while a file exists at a move's old path, and is pruned when the worker puts a file there | Moves are keyed by path (library ops carry no document); a file at the old path is a different document whose saves must stay its own |
+| 2026-12-19 | Failed saves are never dropped for memory; above 512 MiB new captures are refused with an alert | Bounds memory while the library folder is unwritable without losing anything already captured |
+| 2026-12-19 | `.scln` PNGs must be 8-bit RGBA; `flattened.png` must fit the canvas | The app writes only RGBA8, so no conversion copy is needed and a crafted header cannot allocate beyond what the document's own size allows |

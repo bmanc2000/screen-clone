@@ -99,10 +99,15 @@ pub enum FormatError {
         name: String,
         source: image::ImageError,
     },
-    #[error("base.png is {found:?} but the document's canvas is {expected:?}")]
+    #[error("an image is {found:?} but the document's canvas is {expected:?}")]
     SizeMismatch {
         found: (u32, u32),
         expected: (u32, u32),
+    },
+    #[error("{name} is {found:?}, not 8-bit RGBA")]
+    NotRgba8 {
+        name: String,
+        found: image::ColorType,
     },
     #[error("asset {0} does not match its SHA-256 name")]
     BadAsset(String),
@@ -481,34 +486,60 @@ fn open(path: &Path) -> Result<Archive<BufReader<File>>> {
     Archive::new(BufReader::new(file))
 }
 
-/// Decodes a PNG entry with dimension and allocation limits. Its header is read first: when
-/// `expected` is given the size must match it, and the decoder may allocate only what the
-/// declared size needs as 8-bit RGBA (plus [`DECODE_SLACK`]), so a crafted header cannot make
-/// it allocate more than a genuine image of that size would. 16-bit PNGs, which this app never
-/// writes, need twice that and are rejected.
-fn decode_png(name: &str, bytes: &[u8], expected: Option<(u32, u32)>) -> Result<RgbaImage> {
+/// How a PNG entry's size must relate to the document's canvas.
+#[derive(Debug, Clone, Copy)]
+enum Fit {
+    /// Exactly the canvas (`base.png`).
+    Exact((u32, u32)),
+    /// No larger than the canvas on either side (`flattened.png`, which may be cropped).
+    Within((u32, u32)),
+}
+
+/// Decodes a PNG entry with dimension and allocation limits. Its header is read first and
+/// checked before any pixels are decoded: the size against `fit`, and the colour type, which
+/// must be 8-bit RGBA (as this app writes; a palette with transparency decodes to it too).
+/// Anything else is rejected, so no conversion copy is ever made, and the decoder may allocate
+/// only what the declared size needs as 8-bit RGBA (plus [`DECODE_SLACK`]): a crafted header
+/// cannot make it allocate more than a genuine image of that size would.
+fn decode_png(name: &str, bytes: &[u8], fit: Fit) -> Result<RgbaImage> {
+    use image::ImageDecoder as _;
     let err = |source| FormatError::Image {
         name: name.to_owned(),
         source,
     };
-    let reader = || image::ImageReader::with_format(Cursor::new(bytes), image::ImageFormat::Png);
-    let (w, h) = reader().into_dimensions().map_err(err)?;
-    if let Some(expected) = expected
-        && (w, h) != expected
-    {
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_IMAGE_SIDE);
+    limits.max_image_height = Some(MAX_IMAGE_SIDE);
+    let mut reader = image::ImageReader::with_format(Cursor::new(bytes), image::ImageFormat::Png);
+    reader.limits(limits.clone());
+    // Reads only the header.
+    let mut decoder = reader.into_decoder().map_err(err)?;
+    let (w, h) = decoder.dimensions();
+    let fits = match fit {
+        Fit::Exact(c) => (w, h) == c,
+        Fit::Within(c) => w <= c.0 && h <= c.1,
+    };
+    if !fits {
+        let (Fit::Exact(expected) | Fit::Within(expected)) = fit;
         return Err(FormatError::SizeMismatch {
             found: (w, h),
             expected,
         });
     }
-    let mut limits = image::Limits::default();
-    limits.max_image_width = Some(MAX_IMAGE_SIDE);
-    limits.max_image_height = Some(MAX_IMAGE_SIDE);
+    let color = decoder.color_type();
+    if color != image::ColorType::Rgba8 {
+        return Err(FormatError::NotRgba8 {
+            name: name.to_owned(),
+            found: color,
+        });
+    }
     let rgba = u64::from(w) * u64::from(h) * 4;
     limits.max_alloc = Some(rgba.saturating_add(DECODE_SLACK).min(MAX_DECODE_ALLOC));
-    let mut reader = reader();
-    reader.limits(limits);
-    Ok(reader.decode().map_err(err)?.into_rgba8())
+    decoder.set_limits(limits).map_err(err)?;
+    // Already 8-bit RGBA: `into_rgba8` moves the buffer, it does not convert.
+    Ok(image::DynamicImage::from_decoder(decoder)
+        .map_err(err)?
+        .into_rgba8())
 }
 
 /// Reads a whole archive from `reader`: document, metadata, base image and assets.
@@ -524,8 +555,8 @@ fn read_archive<R: Read + Seek>(mut a: Archive<R>) -> Result<(Contents, String)>
     a.manifest()?;
     let (document, version) = a.document()?;
     let base_png = a.require(BASE, MAX_IMAGE_BYTES)?;
-    let expected = (document.canvas.width, document.canvas.height);
-    let base = decode_png(BASE, &base_png, Some(expected))?;
+    let canvas = (document.canvas.width, document.canvas.height);
+    let base = decode_png(BASE, &base_png, Fit::Exact(canvas))?;
     let mut assets = BTreeMap::new();
     for hash in referenced_assets(&document) {
         if !is_hash(hash) {
@@ -539,7 +570,10 @@ fn read_archive<R: Read + Seek>(mut a: Archive<R>) -> Result<(Contents, String)>
         assets.insert(hash.to_owned(), bytes.into());
     }
     // Objects of unknown types may refer to any asset; keep them all to write back on save
-    // (see `write_to`), within the same limits.
+    // (see `write_to`), within the same limits. They are read last, so the parts this build
+    // needs always come first out of the archive's budget, and one that is unreadable, over
+    // a limit or does not match its hash is skipped with a warning (and so dropped on the next
+    // save) rather than making the whole document unreadable.
     if !document.unknown_objects.is_empty() {
         let names: Vec<String> = a
             .zip
@@ -550,11 +584,17 @@ fn read_archive<R: Read + Seek>(mut a: Archive<R>) -> Result<(Contents, String)>
             .collect();
         for name in names {
             let hash = asset_hash(&name).expect("filtered above");
-            let bytes = a.require(&name, MAX_ASSET_BYTES)?;
-            if sha256_hex(&bytes) != hash {
-                return Err(FormatError::BadAsset(hash.to_owned()));
+            match a.require(&name, MAX_ASSET_BYTES) {
+                Ok(bytes) if sha256_hex(&bytes) == hash => {
+                    assets.insert(hash.to_owned(), bytes.into());
+                }
+                Ok(_) => {
+                    tracing::warn!(asset = %name, "skipping an unreferenced asset that does not match its hash");
+                }
+                Err(e) => {
+                    tracing::warn!(asset = %name, error = %e, "skipping an unreadable unreferenced asset");
+                }
             }
-            assets.insert(hash.to_owned(), bytes.into());
         }
     }
     Ok((
@@ -631,17 +671,33 @@ pub fn read_thumbnail(path: &Path) -> Result<Option<Vec<u8>>> {
     a.read(THUMBNAIL, MAX_THUMBNAIL_BYTES)
 }
 
-/// The current render (`flattened.png`), decoded, or `None` if the file has none: it is a
-/// cache, so callers render the document instead.
+/// The current render (`flattened.png`), decoded, or `None` if the file has none or its size
+/// does not fit the document's canvas (it is no larger: a crop only makes it smaller): it is a
+/// cache, so callers render the document instead. The size is checked from the PNG header
+/// before decoding, so a crafted file cannot claim a huge render in a small document.
 ///
 /// # Errors
-/// When the archive is unreadable, too new, or the entry is over its size limit or invalid.
+/// When the archive or document is unreadable, too new, or the entry is over its size limit
+/// or invalid.
 pub fn read_flattened(path: &Path) -> Result<Option<RgbaImage>> {
     let mut a = open(path)?;
     a.manifest()?;
-    a.read(FLATTENED, MAX_IMAGE_BYTES)?
-        .map(|bytes| decode_png(FLATTENED, &bytes, None))
-        .transpose()
+    let canvas = a.document()?.0.canvas;
+    let Some(bytes) = a.read(FLATTENED, MAX_IMAGE_BYTES)? else {
+        return Ok(None);
+    };
+    match decode_png(
+        FLATTENED,
+        &bytes,
+        Fit::Within((canvas.width, canvas.height)),
+    ) {
+        Ok(img) => Ok(Some(img)),
+        Err(FormatError::SizeMismatch { found, expected }) => {
+            tracing::warn!(path = %path.display(), ?found, ?expected, "flattened.png does not fit the canvas; rendering instead");
+            Ok(None)
+        }
+        Err(e) => Err(e),
+    }
 }
 
 /// Rewrites only `metadata.json` of `path` (tags, favourite…), copying every other entry

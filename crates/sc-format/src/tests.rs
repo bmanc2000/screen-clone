@@ -564,6 +564,106 @@ fn base_png_header_is_checked_before_decoding() {
 }
 
 #[test]
+fn bad_assets_of_unknown_objects_are_skipped_not_fatal() {
+    // A newer build's object refers to two assets: one whose bytes do not match its name, and
+    // one over the asset limit. The document still opens, without them.
+    let bad = tiny_png([0, 255, 0, 255]);
+    let bad_hash = sha256_hex(&bad);
+    let big = vec![0_u8; usize::try_from(MAX_ASSET_BYTES).unwrap() + 1];
+    let big_hash = sha256_hex(&big);
+    let bytes = rewrite(&archive(&contents()), |n, d| {
+        Some(if n == DOCUMENT {
+            let mut v: serde_json::Value = serde_json::from_slice(&d).unwrap();
+            let objects = v["objects"].as_array_mut().unwrap();
+            objects.push(serde_json::json!({"type": "sticker", "asset": bad_hash}));
+            objects.push(serde_json::json!({"type": "sticker", "asset": big_hash}));
+            serde_json::to_vec(&v).unwrap()
+        } else {
+            d
+        })
+    });
+    let bytes = {
+        let mut z = ZipWriter::new_append(Cursor::new(bytes)).unwrap();
+        let deflate = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+        z.start_file(asset_name(&bad_hash), deflate).unwrap();
+        z.write_all(b"corrupt").unwrap();
+        z.start_file(asset_name(&big_hash), deflate).unwrap();
+        z.write_all(&big).unwrap();
+        z.finish().unwrap().into_inner()
+    };
+    let back = read_from(Cursor::new(&bytes)).unwrap();
+    assert_eq!(back.document.unknown_objects.len(), 2);
+    assert!(!back.assets.contains_key(&bad_hash));
+    assert!(!back.assets.contains_key(&big_hash));
+    assert_eq!(back.assets.len(), 1, "the needed asset is still read");
+    // The parts this build needs are read before them, out of the same budget.
+    let mut a = Archive::new(Cursor::new(&bytes)).unwrap();
+    a.budget = 64 * 1024;
+    assert!(read_archive(a).is_ok());
+}
+
+/// `contents()` saved in a temp file, with `flattened.png` replaced by `flat`.
+fn file_with_flattened(dir: &Path, flat: &[u8]) -> PathBuf {
+    let path = dir.join("cap.scln");
+    let bytes = rewrite(&archive(&contents()), |n, d| {
+        Some(if n == FLATTENED { flat.to_vec() } else { d })
+    });
+    std::fs::write(&path, bytes).unwrap();
+    path
+}
+
+#[test]
+fn flattened_png_must_fit_the_canvas() {
+    let dir = tempfile::tempdir().unwrap();
+    let c = contents();
+    let path = save_new(dir.path(), "cap", &c, &c.base).unwrap();
+    assert_eq!(
+        read_flattened(&path).unwrap().unwrap().dimensions(),
+        (40, 30)
+    );
+    // Cropped renders are smaller than the canvas, and still read.
+    let cropped = encode_png(&base(20, 10)).unwrap();
+    let path = file_with_flattened(dir.path(), &cropped);
+    assert_eq!(
+        read_flattened(&path).unwrap().unwrap().dimensions(),
+        (20, 10)
+    );
+    // A header claiming more than the canvas (here 2 GiB of pixels) is not decoded: the caller
+    // renders the document instead.
+    for (w, h) in [(32_768, 16_384), (41, 30), (40, 31)] {
+        let huge = with_header_size(&encode_png(&base(40, 30)).unwrap(), w, h);
+        let path = file_with_flattened(dir.path(), &huge);
+        assert!(read_flattened(&path).unwrap().is_none(), "{w}x{h}");
+    }
+}
+
+#[test]
+fn only_8_bit_rgba_pngs_are_decoded() {
+    let rgb = image::DynamicImage::ImageRgba8(base(40, 30)).into_rgb8();
+    let rgba16 = image::DynamicImage::ImageRgba8(base(40, 30)).into_rgba16();
+    for (img, color) in [
+        (image::DynamicImage::ImageRgb8(rgb), image::ColorType::Rgb8),
+        (
+            image::DynamicImage::ImageRgba16(rgba16),
+            image::ColorType::Rgba16,
+        ),
+    ] {
+        let mut png = Vec::new();
+        img.write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        let bytes = rewrite(&archive(&contents()), |n, d| {
+            Some(if n == BASE { png.clone() } else { d })
+        });
+        match read_from(Cursor::new(bytes)) {
+            Err(FormatError::NotRgba8 { name, found }) => {
+                assert_eq!((name.as_str(), found), (BASE, color));
+            }
+            other => panic!("expected {color:?} to be rejected, got {other:?}"),
+        }
+    }
+}
+
+#[test]
 fn document_versions_change_with_annotations_only() {
     let dir = tempfile::tempdir().unwrap();
     let c = contents();
