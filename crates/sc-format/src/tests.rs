@@ -476,3 +476,106 @@ fn oversized_assets_are_rejected() {
         Err(FormatError::TooLarge { .. })
     ));
 }
+
+#[test]
+fn assets_of_unknown_objects_survive_a_save() {
+    // A file from a newer build: an object type this build does not know, using an asset no
+    // known object refers to.
+    let extra = tiny_png([0, 255, 0, 255]);
+    let extra_hash = sha256_hex(&extra);
+    let bytes = rewrite(&archive(&contents()), |n, d| {
+        Some(if n == DOCUMENT {
+            let mut v: serde_json::Value = serde_json::from_slice(&d).unwrap();
+            v["objects"]
+                .as_array_mut()
+                .unwrap()
+                .push(serde_json::json!({"type": "sticker", "asset": extra_hash}));
+            serde_json::to_vec(&v).unwrap()
+        } else {
+            d
+        })
+    });
+    let mut bytes = {
+        let mut z = ZipWriter::new_append(Cursor::new(bytes)).unwrap();
+        z.start_file(asset_name(&extra_hash), SimpleFileOptions::default())
+            .unwrap();
+        z.write_all(&extra).unwrap();
+        z.finish().unwrap().into_inner()
+    };
+    let back = read_from(Cursor::new(&bytes)).unwrap();
+    assert_eq!(back.document.unknown_objects.len(), 1);
+    assert!(back.assets.contains_key(&extra_hash));
+    // Saved and read again by this build: the asset is still there.
+    for _ in 0..2 {
+        let c = read_from(Cursor::new(&bytes)).unwrap();
+        bytes = archive(&c);
+        assert!(entry_names(&bytes).contains(&asset_name(&extra_hash)));
+    }
+    // Once the unknown object is gone, unreferenced assets are dropped as usual.
+    let mut c = read_from(Cursor::new(&bytes)).unwrap();
+    c.document.unknown_objects.clear();
+    assert!(!entry_names(&archive(&c)).contains(&asset_name(&extra_hash)));
+}
+
+/// `png` with its IHDR width and height replaced (and the chunk's CRC fixed up).
+fn with_header_size(png: &[u8], w: u32, h: u32) -> Vec<u8> {
+    fn crc32(bytes: &[u8]) -> u32 {
+        let mut crc = !0u32;
+        for &b in bytes {
+            crc ^= u32::from(b);
+            for _ in 0..8 {
+                crc = if crc & 1 == 1 {
+                    (crc >> 1) ^ 0xEDB8_8320
+                } else {
+                    crc >> 1
+                };
+            }
+        }
+        !crc
+    }
+    let mut out = png.to_vec();
+    // Signature (8), length (4), "IHDR" (4), then width and height.
+    out[16..20].copy_from_slice(&w.to_be_bytes());
+    out[20..24].copy_from_slice(&h.to_be_bytes());
+    let crc = crc32(&out[12..29]);
+    out[29..33].copy_from_slice(&crc.to_be_bytes());
+    out
+}
+
+#[test]
+fn base_png_header_is_checked_before_decoding() {
+    // A header claiming a huge image (whose pixels would need gigabytes) in a small canvas is
+    // rejected from the header alone.
+    let huge = with_header_size(&encode_png(&base(40, 30)).unwrap(), 30_000, 30_000);
+    let bytes = rewrite(&archive(&contents()), |n, d| {
+        Some(if n == BASE { huge.clone() } else { d })
+    });
+    match read_from(Cursor::new(bytes)) {
+        Err(FormatError::SizeMismatch { found, expected }) => {
+            assert_eq!((found, expected), ((30_000, 30_000), (40, 30)));
+        }
+        other => panic!("expected a size mismatch, got {other:?}"),
+    }
+    // A header that matches the canvas still decodes.
+    assert!(read_from(Cursor::new(archive(&contents()))).is_ok());
+}
+
+#[test]
+fn document_versions_change_with_annotations_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let c = contents();
+    let path = save_new(dir.path(), "cap", &c, &c.base).unwrap();
+    let (_, v) = read_versioned(&path).unwrap();
+    assert_eq!(v, document_version(&c.document).unwrap());
+    assert_eq!(read_summary(&path).unwrap().version, v);
+    update_metadata(&path, |m| m.tags.push("later".into())).unwrap();
+    assert_eq!(
+        read_versioned(&path).unwrap().1,
+        v,
+        "tags are not annotations"
+    );
+    let mut d = c.clone();
+    d.document.objects.pop();
+    save(&path, &d, &d.base).unwrap();
+    assert_ne!(read_versioned(&path).unwrap().1, v);
+}

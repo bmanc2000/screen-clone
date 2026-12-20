@@ -873,8 +873,8 @@ fn library_viewport() -> egui::ViewportId {
     egui::ViewportId::from_hash_of("screen-clone-library")
 }
 
-/// Opens the library index, starts the watcher, and catches up with the folder (and purges
-/// old trash) on a background thread. Failures are logged; the app works without a library.
+/// Opens the library index, starts the watcher, and on a background thread removes stale
+/// leftovers of interrupted saves, catches up with the folder and purges old trash. Failures are logged; the app works without a library.
 fn open_library(ctx: &egui::Context) -> (Option<Arc<Library>>, Option<sc_library::Watcher>) {
     let opened = output::library_dir().and_then(|dir| {
         let db = output::library_db()?;
@@ -900,6 +900,7 @@ fn open_library(ctx: &egui::Context) -> (Option<Arc<Library>>, Option<sc_library
     let spawned = std::thread::Builder::new()
         .name("library-sync".into())
         .spawn(move || {
+            bg.clean_leftovers();
             if let Err(e) = bg.sync() {
                 tracing::error!(error = %e, "library sync failed");
             }

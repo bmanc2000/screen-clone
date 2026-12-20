@@ -90,12 +90,16 @@ assets/<sha256>.png   cursor and any other bitmap object
 - `base.png` bytes are kept in memory with the document, so a save never re-encodes it.
   `flattened.png` and `thumbnail.webp` (lossless, at most 320 px wide and 2048 px tall) are
   re-rendered on every save; readers treat them as caches and do not require them.
-- Only assets referenced by Image objects are written; each is checked against its SHA-256
-  name on write and read, and the same bitmap is stored once.
+- Only assets referenced by Image objects are written, so a deleted object's bitmap goes with
+  it; while the document holds objects of unknown types (which may refer to assets this build
+  cannot see) every asset in the file is read and written back. Each is checked against its
+  SHA-256 name on write and read, and the same bitmap is stored once.
 - Reading never trusts the archive: at most 4096 entries; names with `..`, a root, a drive or a
   backslash reject the file; JSON entries are read through a 32 MiB limit and images through
-  512 MiB whatever their headers say; PNG decoding is capped at 32768 px per side and 2 GiB of
-  allocation; `base.png` must match the canvas.
+  512 MiB whatever their headers say. A PNG's header is read before it is decoded: `base.png`
+  must match the canvas, and decoding may allocate only what the declared size needs as 8-bit
+  RGBA plus 16 MiB (and never more than 2 GiB, at most 32768 px per side), so 16-bit PNGs,
+  which the app never writes, are refused.
 
 ## Library
 
@@ -116,9 +120,9 @@ assets/<sha256>.png   cursor and any other bitmap object
   newer capture with the same name (it gets a `_2` suffix).
 - Index keys are case-insensitive on Windows. Explicit refreshes (watcher, app) always re-read
   the file and are serialised, so an older read never overwrites a newer one; only the
-  start-up sync skips files by size and modification time. The start-up sync also deletes our
-  own stale temp files (`.<stem>.<pid>-<n>.<ext>.part`) and empty name reservations older than
-  a minute. Watcher batches are applied after 300 ms of quiet or 2 s at most, and more than
+  start-up sync skips files by size and modification time. Only at start-up, before that sync,
+  the app deletes our own stale temp files (`.<stem>.<pid>-<n>.<ext>.part`) and empty name
+  reservations older than a minute; later syncs (a watcher overflow) delete nothing. Watcher batches are applied after 300 ms of quiet or 2 s at most, and more than
   256 paths become a full sync.
 - Archives decompress at most 1 GiB in total; assets at most 32 MiB and thumbnails 16 MiB
   each. Thumbnails larger than 320 × 2048 are refused before decoding.

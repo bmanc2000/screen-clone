@@ -525,7 +525,7 @@ fn concurrent_refreshes_never_keep_an_older_read() {
 }
 
 #[test]
-fn sync_removes_only_our_stale_leftovers() {
+fn start_up_cleaning_removes_only_our_stale_leftovers() {
     let f = Fixture::new();
     sample(&f);
     let root = f.root();
@@ -541,6 +541,10 @@ fn sync_removes_only_our_stale_leftovers() {
     for p in [&stale_tmp, &stale_empty, &not_ours] {
         set_mtime(p, old);
     }
+    // A sync (also run by the watcher while the app runs) deletes nothing.
+    f.lib.sync().unwrap();
+    assert!(stale_tmp.exists() && stale_empty.exists());
+    f.lib.clean_leftovers();
     f.lib.sync().unwrap();
     assert!(!stale_tmp.exists() && !stale_empty.exists());
     assert!(fresh_empty.exists(), "a save may be in progress");

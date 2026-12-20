@@ -329,8 +329,10 @@ impl Library {
     }
 
     /// Deletes our own stale leftovers in the library folder and the trash: temporary files
-    /// of an interrupted save, and empty name reservations, once older than a minute.
-    fn clean_leftovers(&self) {
+    /// of an interrupted save, and empty name reservations, once older than a minute. Call it
+    /// once at start-up, before [`Library::sync`]: while the app runs its own saves may
+    /// legitimately leave such files for a moment.
+    pub fn clean_leftovers(&self) {
         let now = SystemTime::now();
         for dir in [self.root.clone(), self.trash_dir()] {
             let Ok(entries) = std::fs::read_dir(&dir) else {
@@ -361,13 +363,12 @@ impl Library {
     }
 
     /// Brings the index in line with the folder: new and changed files are read, missing ones
-    /// dropped. Unchanged files (same size and modification time) are not opened. Stale
-    /// leftovers of interrupted saves are removed first.
+    /// dropped. Unchanged files (same size and modification time) are not opened. Files are
+    /// never deleted here; see [`Library::clean_leftovers`].
     ///
     /// # Errors
     /// On database errors; unreadable files are counted in [`SyncReport::failed`].
     pub fn sync(&self) -> Result<SyncReport> {
-        self.clean_leftovers();
         let mut report = SyncReport::default();
         let files = self.scan();
         let mut seen = std::collections::HashSet::new();

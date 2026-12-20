@@ -61,9 +61,12 @@ const MAX_ASSET_BYTES: u64 = 32 << 20;
 pub const MAX_THUMBNAIL_BYTES: u64 = 16 << 20;
 /// Most bytes decompressed from one archive in total, across all entries.
 const MAX_TOTAL_BYTES: u64 = 1 << 30;
-/// Largest image accepted, per side, and the most memory a decoder may allocate.
+/// Largest image accepted, per side, and the most memory a decoder may ever allocate.
 const MAX_IMAGE_SIDE: u32 = 32_768;
 const MAX_DECODE_ALLOC: u64 = 2 << 30;
+/// What a PNG decoder may allocate beyond the RGBA pixels its header declares (row buffers,
+/// the inflate window).
+const DECODE_SLACK: u64 = 16 << 20;
 
 /// Why an archive could not be read or written.
 #[derive(Debug, thiserror::Error)]
@@ -188,6 +191,13 @@ fn asset_name(hash: &str) -> String {
     format!("{ASSET_DIR}{hash}.png")
 }
 
+/// The hash in an asset entry name `assets/<sha256>.png`, if it is one.
+fn asset_hash(name: &str) -> Option<&str> {
+    name.strip_prefix(ASSET_DIR)?
+        .strip_suffix(".png")
+        .filter(|h| is_hash(h))
+}
+
 /// The asset hashes the document's Image objects refer to, without duplicates.
 fn referenced_assets(doc: &Document) -> std::collections::BTreeSet<&str> {
     doc.objects
@@ -264,8 +274,15 @@ pub fn write_to<W: Write + Seek>(w: W, contents: &Contents, flattened: &RgbaImag
             expected,
         });
     }
+    // Objects of types this build does not know may refer to assets too, in ways it cannot
+    // see: while there are any, every asset is kept. Otherwise only referenced ones are
+    // written, so assets of deleted objects are dropped.
+    let mut wanted = referenced_assets(doc);
+    if !doc.unknown_objects.is_empty() {
+        wanted.extend(contents.assets.keys().map(String::as_str));
+    }
     let mut assets = Vec::new();
-    for hash in referenced_assets(doc) {
+    for hash in wanted {
         let bytes = contents
             .assets
             .get(hash)
@@ -456,19 +473,34 @@ fn open(path: &Path) -> Result<Archive<BufReader<File>>> {
     Archive::new(BufReader::new(file))
 }
 
-/// Decodes a PNG entry with dimension and allocation limits.
-fn decode_png(name: &str, bytes: &[u8]) -> Result<RgbaImage> {
+/// Decodes a PNG entry with dimension and allocation limits. Its header is read first: when
+/// `expected` is given the size must match it, and the decoder may allocate only what the
+/// declared size needs as 8-bit RGBA (plus [`DECODE_SLACK`]), so a crafted header cannot make
+/// it allocate more than a genuine image of that size would. 16-bit PNGs, which this app never
+/// writes, need twice that and are rejected.
+fn decode_png(name: &str, bytes: &[u8], expected: Option<(u32, u32)>) -> Result<RgbaImage> {
     let err = |source| FormatError::Image {
         name: name.to_owned(),
         source,
     };
-    let mut reader = image::ImageReader::with_format(Cursor::new(bytes), image::ImageFormat::Png);
+    let reader = || image::ImageReader::with_format(Cursor::new(bytes), image::ImageFormat::Png);
+    let (w, h) = reader().into_dimensions().map_err(err)?;
+    if let Some(expected) = expected
+        && (w, h) != expected
+    {
+        return Err(FormatError::SizeMismatch {
+            found: (w, h),
+            expected,
+        });
+    }
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(MAX_IMAGE_SIDE);
     limits.max_image_height = Some(MAX_IMAGE_SIDE);
-    limits.max_alloc = Some(MAX_DECODE_ALLOC);
+    let rgba = u64::from(w) * u64::from(h) * 4;
+    limits.max_alloc = Some(rgba.saturating_add(DECODE_SLACK).min(MAX_DECODE_ALLOC));
+    let mut reader = reader();
     reader.limits(limits);
-    Ok(reader.decode().map_err(err)?.to_rgba8())
+    Ok(reader.decode().map_err(err)?.into_rgba8())
 }
 
 /// Reads a whole archive from `reader`: document, metadata, base image and assets.
@@ -484,14 +516,8 @@ fn read_archive<R: Read + Seek>(mut a: Archive<R>) -> Result<(Contents, String)>
     a.manifest()?;
     let (document, version) = a.document()?;
     let base_png = a.require(BASE, MAX_IMAGE_BYTES)?;
-    let base = decode_png(BASE, &base_png)?;
     let expected = (document.canvas.width, document.canvas.height);
-    if base.dimensions() != expected {
-        return Err(FormatError::SizeMismatch {
-            found: base.dimensions(),
-            expected,
-        });
-    }
+    let base = decode_png(BASE, &base_png, Some(expected))?;
     let mut assets = BTreeMap::new();
     for hash in referenced_assets(&document) {
         if !is_hash(hash) {
@@ -503,6 +529,25 @@ fn read_archive<R: Read + Seek>(mut a: Archive<R>) -> Result<(Contents, String)>
             return Err(FormatError::BadAsset(hash.to_owned()));
         }
         assets.insert(hash.to_owned(), bytes.into());
+    }
+    // Objects of unknown types may refer to any asset; keep them all to write back on save
+    // (see `write_to`), within the same limits.
+    if !document.unknown_objects.is_empty() {
+        let names: Vec<String> = a
+            .zip
+            .file_names()
+            // Names were checked when the archive was opened.
+            .filter_map(|n| n.ok().map(std::borrow::Cow::into_owned))
+            .filter(|n| asset_hash(n).is_some_and(|h| !assets.contains_key(h)))
+            .collect();
+        for name in names {
+            let hash = asset_hash(&name).expect("filtered above");
+            let bytes = a.require(&name, MAX_ASSET_BYTES)?;
+            if sha256_hex(&bytes) != hash {
+                return Err(FormatError::BadAsset(hash.to_owned()));
+            }
+            assets.insert(hash.to_owned(), bytes.into());
+        }
     }
     Ok((
         Contents {
@@ -586,7 +631,7 @@ pub fn read_flattened(path: &Path) -> Result<RgbaImage> {
     let mut a = open(path)?;
     a.manifest()?;
     let bytes = a.require(FLATTENED, MAX_IMAGE_BYTES)?;
-    decode_png(FLATTENED, &bytes)
+    decode_png(FLATTENED, &bytes, None)
 }
 
 /// Rewrites only `metadata.json` of `path` (tags, favourite…), copying every other entry
