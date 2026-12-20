@@ -213,6 +213,51 @@ mod tests {
         assert_eq!(l.extreme_bg_color, LIGHT.bg);
     }
 
+    /// WCAG 2.1 relative luminance of an opaque colour.
+    fn luminance(c: Color32) -> f64 {
+        let ch = |v: u8| {
+            let v = f64::from(v) / 255.0;
+            if v <= 0.040_45 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * ch(c.r()) + 0.7152 * ch(c.g()) + 0.0722 * ch(c.b())
+    }
+
+    fn contrast(a: Color32, b: Color32) -> f64 {
+        let (x, y) = (luminance(a), luminance(b));
+        (x.max(y) + 0.05) / (x.min(y) + 0.05)
+    }
+
+    /// Every text colour the themes produce is readable on every fill it is drawn on:
+    /// 4.5:1 for body text (WCAG AA), 3:1 for muted hint text on panels.
+    #[test]
+    fn text_has_enough_contrast_on_every_fill_in_both_themes() {
+        for theme in [Theme::Dark, Theme::Light] {
+            let t = tokens(theme);
+            for fill in [t.bg, t.surface, t.surface_2] {
+                assert!(contrast(t.text, fill) >= 4.5, "{theme:?} text on {fill:?}");
+                assert!(
+                    contrast(t.text_muted, fill) >= 3.0,
+                    "{theme:?} muted on {fill:?}"
+                );
+            }
+            let v = visuals(theme);
+            let w = &v.widgets;
+            for (name, state) in [
+                ("inactive", &w.inactive),
+                ("hovered", &w.hovered),
+                ("active", &w.active),
+                ("open", &w.open),
+            ] {
+                let ratio = contrast(state.fg_stroke.color, state.bg_fill);
+                assert!(ratio >= 4.5, "{theme:?} {name} button text: {ratio:.2}");
+            }
+        }
+    }
+
     #[test]
     fn preference_names_round_trip() {
         for p in [

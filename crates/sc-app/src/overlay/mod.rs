@@ -17,10 +17,12 @@ pub use state::Outcome;
 use slots::{Slot, SlotState};
 use state::{Handle, Key, OverlayState, Tool, ToolbarAction};
 
-const ACCENT: Color32 = Color32::from_rgb(0x8B, 0x6C, 0xFF);
+// The overlay always sits over a dimmed desktop, so it always uses the dark theme, whatever
+// Windows' setting: its colours and its widgets' visuals both come from `theme::DARK`.
+const ACCENT: Color32 = crate::theme::DARK.accent;
 const DIM: Color32 = Color32::from_black_alpha(110);
-const PANEL: Color32 = Color32::from_rgba_premultiplied(0x17, 0x1A, 0x21, 0xF0);
-const TEXT: Color32 = Color32::from_rgb(0xE7, 0xE9, 0xEE);
+const PANEL: Color32 = crate::theme::DARK.surface;
+const TEXT: Color32 = crate::theme::DARK.text;
 /// Handle hit radius in logical points; converted to pixels per monitor.
 const GRAB_RADIUS_PT: f32 = 6.0;
 /// Pixels shown on each side of the centre pixel in the magnifier.
@@ -515,9 +517,11 @@ impl Overlay {
                     .fill(PANEL)
                     .corner_radius(CornerRadius::same(10))
                     .inner_margin(egui::Margin::symmetric(10, 8))
-                    .stroke(Stroke::new(1.0, Color32::from_rgb(0x2A, 0x2F, 0x3A)))
+                    .stroke(Stroke::new(1.0, crate::theme::DARK.border))
                     .show(ui, |ui| {
-                        ui.visuals_mut().override_text_color = Some(TEXT);
+                        // Not the app's theme: in light mode its pale button fills would sit
+                        // under this panel's light text with no contrast.
+                        ui.set_visuals(crate::theme::visuals(egui::Theme::Dark));
                         ui.horizontal(|ui| {
                             let tool = self.state.tool();
                             if ui
@@ -572,7 +576,7 @@ impl Overlay {
                                  arrows nudge (Shift ×10) · Enter: capture · Esc: cancel",
                             )
                             .size(11.0)
-                            .color(Color32::from_rgb(0x9A, 0xA3, 0xB2)),
+                            .color(crate::theme::DARK.text_muted),
                         );
                     });
             })
