@@ -88,8 +88,17 @@ assets/<sha256>.png   cursor and any other bitmap object
   the other entries raw. Saving from the editor keeps the tags and favourite already in the
   file, so library edits made while a capture is open are not overwritten.
 - `base.png` bytes are kept in memory with the document, so a save never re-encodes it.
-  `flattened.png` and `thumbnail.webp` (lossless, at most 320 px wide and 2048 px tall) are
-  re-rendered on every save; readers treat them as caches and do not require them.
+  `flattened.png` and `thumbnail.webp` (lossless, at most 320 px wide and 2048 px tall, keeping
+  the aspect ratio) are re-rendered on every save; readers treat them as caches and do not
+  require them (Copy and Export render the document when `flattened.png` is missing or
+  broken).
+- The SHA-256 of the stored `document.json` is the document's *version*. It changes with the
+  annotations but not with a tag or favourite change or a move. The editor remembers the
+  version it opened or last saved; a save into an existing file only replaces it when the file
+  still holds that version (or the one this app last wrote for the same open document), and
+  otherwise writes the edits as a new capture, so a late or retried save never replaces newer
+  edits. A document whose file was deleted is likewise saved once as a new capture, and its
+  later saves go to that file.
 - Only assets referenced by Image objects are written, so a deleted object's bitmap goes with
   it; while the document holds objects of unknown types (which may refer to assets this build
   cannot see) every asset in the file is read and written back. Each is checked against its
@@ -116,9 +125,15 @@ assets/<sha256>.png   cursor and any other bitmap object
 - Trash is the `Trash` subfolder. Moving a capture there records the time in the index and
   sets the file's modification time to now (the move is undone if that fails); a capture is
   purged at start-up only when both are over 30 days old, so a file dropped into the trash by
-  Explorer, a future time or a skewed clock never purges early. Restoring never overwrites a
-  newer capture with the same name (it gets a `_2` suffix).
-- Index keys are case-insensitive on Windows. Explicit refreshes (watcher, app) always re-read
+  Explorer (keeping an old time) or a future modification time never purges early; a system
+  clock set weeks ahead does. Stamping the time is retried briefly in case a scanner holds the
+  file. Unreadable files in the trash have no recorded trash time, so they are never purged;
+  they are logged for the user to delete. Restoring never overwrites a newer capture with the
+  same name (it gets a `_2` suffix).
+- Index keys are case-insensitive on Windows, approximating NTFS: each BMP character is
+  upper-cased by its one-to-one mapping (so final sigma matches and the Kelvin sign is not
+  `k`), a `\\?\` prefix is ignored and `/` counts as a separator. Sort by name orders the
+  shown title (window title, else file name) after Unicode lower-casing, in Rust. Explicit refreshes (watcher, app) always re-read
   the file and are serialised, so an older read never overwrites a newer one; only the
   start-up sync skips files by size and modification time. Only at start-up, before that sync,
   the app deletes our own stale temp files (`.<stem>.<pid>-<n>.<ext>.part`) and empty name
@@ -185,3 +200,7 @@ assets/<sha256>.png   cursor and any other bitmap object
 | 2026-12-19 | The trash time is the file's modification time, set when it is trashed | Survives index rebuilds without another field in the file |
 | 2026-12-19 | The editor opens a capture only after its `.scln` is written (on the worker) | "Persist first" without blocking the UI thread; costs the save time on capture-to-editor latency |
 | 2026-12-19 | The library is a second egui viewport; changes go through the output worker | Keeps file writes off the UI thread and in order with editor saves |
+| 2026-12-20 | A save checks the file's `document.json` hash against the version it started from; a mismatch saves the edits as a new capture | File times are too coarse to tell two quick saves apart, and tag edits and moves rewrite the file without touching annotations |
+| 2026-12-20 | A capture that could not be written is kept as a failed save for Retry and quit | It has no edits, so the "unsaved edits" path would drop it |
+| 2026-12-20 | Index path keys upper-case each BMP character (schema v3), compared component-wise in safe Rust | Matches NTFS name rules closer than lower-casing; the volume's exact upcase table needs Win32 calls, kept out of `sc-library` |
+| 2026-12-20 | Stale leftovers are deleted only at start-up | A sync mid-session (watcher overflow) must never touch files a save may be using |

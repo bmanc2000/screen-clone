@@ -75,7 +75,7 @@ impl Filter {
             Filter::All => {}
             Filter::Favorites => q.scope = Scope::Favorites,
             Filter::Trash => q.scope = Scope::Trash,
-            Filter::Last7Days => q.from = Some(seconds(&now.checked_sub(Span::new().days(7)))),
+            Filter::Last7Days => q.from = Some(last_7_days_from(now)),
             Filter::Today => (q.from, q.to) = day_range(now),
             Filter::ThisWeek => (q.from, q.to) = week_range(now),
             Filter::Year(y) => (q.from, q.to) = year_range(*y, now),
@@ -88,6 +88,16 @@ impl Filter {
 
 fn seconds(z: &Result<Zoned, jiff::Error>) -> i64 {
     z.as_ref().map_or(i64::MIN, |z| z.timestamp().as_second())
+}
+
+/// Start of "Last 7 days" in Unix seconds: midnight six days before today, so the range is
+/// today and the six days before it. It moves only at midnight, which keeps the list (cached
+/// per day) and its count in step.
+pub fn last_7_days_from(now: &Zoned) -> i64 {
+    seconds(
+        &now.start_of_day()
+            .and_then(|d| d.checked_sub(Span::new().days(6))),
+    )
 }
 
 /// `[start of today, start of tomorrow)` in Unix seconds.
@@ -407,7 +417,7 @@ impl LibraryWindow {
         let c = self.counts.clone();
         let (today_from, today_to) = day_range(now);
         let (week_from, week_to) = week_range(now);
-        let last7 = seconds(&now.checked_sub(Span::new().days(7)));
+        let last7 = last_7_days_from(now);
         let within = |from: Option<i64>, to: Option<i64>| {
             c.times
                 .iter()

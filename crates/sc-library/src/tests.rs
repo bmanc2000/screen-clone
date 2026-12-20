@@ -476,6 +476,26 @@ fn a_capture_dropped_into_the_trash_by_another_program_is_not_purged_at_once() {
 }
 
 #[test]
+fn unreadable_files_in_the_trash_are_left_alone() {
+    let f = Fixture::new();
+    std::fs::create_dir_all(f.lib.trash_dir()).unwrap();
+    let broken = f.lib.trash_dir().join("broken.scln");
+    std::fs::write(&broken, b"not a capture").unwrap();
+    let now = SystemTime::now();
+    set_mtime(&broken, now - Duration::from_hours(90 * 24));
+    f.lib.sync().unwrap();
+    // No trash time is known for it, so it is never purged, however long it waits.
+    assert_eq!(f.lib.purge_trash(now).unwrap(), 0);
+    assert_eq!(
+        f.lib
+            .purge_trash(now + Duration::from_hours(400 * 24))
+            .unwrap(),
+        0
+    );
+    assert!(broken.exists());
+}
+
+#[test]
 fn trashing_is_undone_when_the_trash_time_cannot_be_stamped() {
     let f = Fixture::new();
     let [a, ..] = sample(&f);
@@ -565,6 +585,115 @@ fn paths_match_case_insensitively_on_windows() {
     // Refreshing under another spelling updates the same row.
     f.lib.refresh_path(&upper).unwrap();
     assert_eq!(f.lib.counts().unwrap().all, 3);
+    // Verbatim prefixes and separator spellings name the same file.
+    let verbatim = PathBuf::from(format!(r"\\?\{}", a.display()));
+    assert!(same_path(&a, &verbatim));
+    let slashes = PathBuf::from(a.to_string_lossy().replace('\\', "//"));
+    assert!(same_path(&a, &slashes));
+    assert!(same_path(
+        &f.lib.entry(&verbatim).unwrap().unwrap().path,
+        &a
+    ));
+}
+
+#[cfg(windows)]
+#[test]
+fn names_compare_as_ntfs_upper_cases_them() {
+    // Final and medial sigma upper-case alike; the Kelvin sign is not the letter k.
+    assert!(same_path(Path::new("ΟΔΟΣ.scln"), Path::new("οδος.scln")));
+    assert!(same_path(Path::new("οδοσ.scln"), Path::new("ΟΔΟς.scln")));
+    assert!(!same_path(Path::new("\u{212A}.scln"), Path::new("k.scln")));
+    assert!(same_path(Path::new("ÄBC.scln"), Path::new("äbc.SCLN")));
+    // Characters outside the BMP are not folded (NTFS folds UTF-16 units).
+    assert!(!same_path(
+        Path::new("\u{10428}.scln"),
+        Path::new("\u{10400}.scln")
+    ));
+    assert!(same_path(Path::new(r"C:\a\\b\"), Path::new("c:/A/b")));
+}
+
+#[test]
+fn an_index_with_old_path_keys_is_refilled_without_duplicates() {
+    let f = Fixture::new();
+    sample(&f);
+    f.lib.sync().unwrap();
+    let root = f.root();
+    let db = f.db();
+    drop(f.lib);
+    {
+        // Pretend the index is a version 2 one with lower-cased keys.
+        let conn = Connection::open(&db).unwrap();
+        conn.execute("UPDATE captures SET path_key = lower(path_key)", [])
+            .unwrap();
+        conn.pragma_update(None, "user_version", 2).unwrap();
+    }
+    let lib = Library::open(&root, &db).unwrap();
+    assert_eq!(lib.counts().unwrap().all, 0, "old rows dropped");
+    assert_eq!(lib.sync().unwrap().indexed, 3);
+    assert_eq!(lib.counts().unwrap().all, 3);
+}
+
+#[test]
+fn name_sort_uses_the_shown_title_with_unicode_case() {
+    let f = Fixture::new();
+    let root = f.root();
+    // SQLite's ASCII-only `lower` would put "ÁBZ" before "ába".
+    capture(&root, "z", "App", "ÁBZ", "2026-12-01T00:00:00Z", &[]);
+    capture(&root, "y", "App", "ába", "2026-12-02T00:00:00Z", &[]);
+    capture(&root, "x", "App", "Zebra", "2026-12-03T00:00:00Z", &[]);
+    // A blank title shows (and sorts by) the file name.
+    capture(&root, "m-file", "App", "   ", "2026-12-04T00:00:00Z", &[]);
+    f.lib.sync().unwrap();
+    let q = Query {
+        sort: Sort::Name,
+        ..Query::default()
+    };
+    assert_eq!(search(&f.lib, q.clone()), ["m-file", "x", "y", "z"]);
+    let q = Query {
+        limit: Some(2),
+        ..q
+    };
+    assert_eq!(
+        search(&f.lib, q),
+        ["m-file", "x"],
+        "the limit applies after sorting"
+    );
+}
+
+#[test]
+fn tags_with_odd_spacing_in_the_file_can_be_removed() {
+    let f = Fixture::new();
+    let a = capture(
+        &f.root(),
+        "a",
+        "App",
+        "T",
+        "2026-12-01T00:00:00Z",
+        &["  Needs   Review ", "ok"],
+    );
+    f.lib.sync().unwrap();
+    let e = f.lib.entry(&a).unwrap().unwrap();
+    assert_eq!(e.tags, ["Needs Review", "ok"], "listed normalised");
+    // Adding the listed name again does not duplicate it.
+    f.lib.add_tag(&a, "needs review").unwrap();
+    assert_eq!(
+        sc_format::read_summary(&a)
+            .unwrap()
+            .document
+            .metadata
+            .tags
+            .len(),
+        2
+    );
+    f.lib.remove_tag(&a, "Needs Review").unwrap();
+    assert_eq!(f.lib.entry(&a).unwrap().unwrap().tags, ["ok"]);
+    assert_eq!(
+        sc_format::read_summary(&a).unwrap().document.metadata.tags,
+        ["ok"]
+    );
+    // A blank tag removes nothing.
+    f.lib.remove_tag(&a, "  ").unwrap();
+    assert_eq!(f.lib.entry(&a).unwrap().unwrap().tags, ["ok"]);
 }
 
 /// Index, search and count timings with 5000 captures.

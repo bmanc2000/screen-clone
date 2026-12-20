@@ -69,9 +69,10 @@ fn filters_map_to_date_ranges() {
             Some(ts("2026-01-01T00:00:00Z"))
         )
     );
+    // Today and the six days before it, from midnight: the same all day long.
     assert_eq!(
         Filter::Last7Days.query(&n).from,
-        Some(ts("2026-12-12T15:00:00Z"))
+        Some(ts("2026-12-13T00:00:00Z"))
     );
     assert_eq!(Filter::Trash.query(&n).scope, Scope::Trash);
     assert_eq!(

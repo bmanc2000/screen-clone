@@ -233,10 +233,18 @@ fn encode_png(img: &RgbaImage) -> Result<Vec<u8>, image::ImageError> {
 /// When `flattened` is empty or encoding fails.
 pub fn thumbnail(flattened: &RgbaImage) -> Result<Vec<u8>, image::ImageError> {
     let (w, h) = flattened.dimensions();
-    let tw = w.clamp(1, THUMBNAIL_WIDTH);
-    let th = u32::try_from(u64::from(h) * u64::from(tw) / u64::from(w.max(1)))
-        .unwrap_or(u32::MAX)
-        .clamp(1, THUMBNAIL_MAX_HEIGHT);
+    let scaled = |n: u32, num: u32, den: u32| {
+        u32::try_from(u64::from(n) * u64::from(num) / u64::from(den.max(1)))
+            .unwrap_or(u32::MAX)
+            .max(1)
+    };
+    let mut tw = w.clamp(1, THUMBNAIL_WIDTH);
+    let mut th = scaled(h, tw, w);
+    if th > THUMBNAIL_MAX_HEIGHT {
+        // Too tall at full width: fit the height and narrow the width to keep the aspect.
+        th = THUMBNAIL_MAX_HEIGHT;
+        tw = scaled(w, th, h).min(tw);
+    }
     let small;
     let img = if (tw, th) == (w, h) {
         flattened
@@ -623,15 +631,17 @@ pub fn read_thumbnail(path: &Path) -> Result<Option<Vec<u8>>> {
     a.read(THUMBNAIL, MAX_THUMBNAIL_BYTES)
 }
 
-/// The current render (`flattened.png`), decoded.
+/// The current render (`flattened.png`), decoded, or `None` if the file has none: it is a
+/// cache, so callers render the document instead.
 ///
 /// # Errors
-/// When the archive is unreadable, too new, or the entry is missing or invalid.
-pub fn read_flattened(path: &Path) -> Result<RgbaImage> {
+/// When the archive is unreadable, too new, or the entry is over its size limit or invalid.
+pub fn read_flattened(path: &Path) -> Result<Option<RgbaImage>> {
     let mut a = open(path)?;
     a.manifest()?;
-    let bytes = a.require(FLATTENED, MAX_IMAGE_BYTES)?;
-    decode_png(FLATTENED, &bytes, None)
+    a.read(FLATTENED, MAX_IMAGE_BYTES)?
+        .map(|bytes| decode_png(FLATTENED, &bytes, None))
+        .transpose()
 }
 
 /// Rewrites only `metadata.json` of `path` (tags, favourite…), copying every other entry

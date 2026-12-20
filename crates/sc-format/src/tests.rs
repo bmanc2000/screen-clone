@@ -123,8 +123,11 @@ fn thumbnails_are_320_wide_and_bounded() {
     let t = thumbnail(&base(1280, 720)).unwrap();
     let t = image::load_from_memory(&t).unwrap();
     assert_eq!((t.width(), t.height()), (320, 180));
+    // A tall, narrow capture keeps its shape: the height is capped and the width follows.
     let t = image::load_from_memory(&thumbnail(&base(400, 20_000)).unwrap()).unwrap();
-    assert_eq!((t.width(), t.height()), (320, THUMBNAIL_MAX_HEIGHT));
+    assert_eq!((t.width(), t.height()), (40, THUMBNAIL_MAX_HEIGHT));
+    let t = image::load_from_memory(&thumbnail(&base(2, 30_000)).unwrap()).unwrap();
+    assert_eq!((t.width(), t.height()), (1, THUMBNAIL_MAX_HEIGHT));
 }
 
 #[test]
@@ -394,7 +397,7 @@ fn files_save_atomically_and_partial_reads_work() {
     assert_eq!(s.manifest.format_version, FORMAT_VERSION);
     assert_eq!(s.document.metadata.window_title, "Invoices");
     assert!(read_thumbnail(&a).unwrap().is_some());
-    assert_eq!(read_flattened(&a).unwrap(), *c.base);
+    assert_eq!(read_flattened(&a).unwrap().unwrap(), *c.base);
     assert_eq!(
         std::fs::read_dir(dir.path()).unwrap().count(),
         2,

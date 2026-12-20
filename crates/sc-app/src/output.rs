@@ -417,13 +417,16 @@ impl Worker {
                 },
             ),
             Job::CopyFile(path) => Done::message(
-                match read_flattened(&path).and_then(|img| self.copy(&img)) {
+                match self.read_flattened(&path).and_then(|img| self.copy(&img)) {
                     Ok(()) => "Copied to the clipboard".to_owned(),
                     Err(e) => failed("copying", &e),
                 },
             ),
             Job::ExportFile { src, dest } => Done::message(
-                match read_flattened(&src).and_then(|img| save_as(&img, &dest)) {
+                match self
+                    .read_flattened(&src)
+                    .and_then(|img| save_as(&img, &dest))
+                {
                     Ok(()) => format!("Saved {}", dest.display()),
                     Err(e) => failed("exporting", &e),
                 },
@@ -629,6 +632,20 @@ impl Worker {
         Ok((path, version, note))
     }
 
+    /// A library capture's current render: its `flattened.png`, or, when that cache is
+    /// missing or unreadable, the document rendered again.
+    fn read_flattened(&self, path: &Path) -> Result<RgbaImage> {
+        match sc_format::read_flattened(path) {
+            Ok(Some(img)) => return Ok(img),
+            Ok(None) => {}
+            Err(e) => {
+                tracing::warn!(path = %path.display(), error = %e, "unreadable flattened.png; rendering instead");
+            }
+        }
+        let c = sc_format::read(path).with_context(|| format!("reading {}", path.display()))?;
+        sc_render::flatten(&c.document, &c.base, &self.fonts).context("rendering the image")
+    }
+
     fn quick_export(&self, img: &RgbaImage, export: &Export) -> Result<PathBuf> {
         let bytes = sc_render::encode(img, ExportFormat::Png).context("encoding the image")?;
         let stem = format!("{}_edited", export.name);
@@ -685,10 +702,6 @@ pub fn stem_of(path: &Path) -> String {
         || "capture".to_owned(),
         |s| s.to_string_lossy().into_owned(),
     )
-}
-
-fn read_flattened(path: &Path) -> Result<RgbaImage> {
-    sc_format::read_flattened(path).with_context(|| format!("reading {}", path.display()))
 }
 
 /// Encodes `img` in the format of `path`'s extension and writes it there, atomically: a failed
@@ -1096,6 +1109,58 @@ mod tests {
         });
         assert!(done.message.starts_with("Saved"), "{}", done.message);
         assert_eq!(image::open(&dest).unwrap().dimensions(), (6, 4));
+    }
+
+    /// Rewrites the `.scln` at `path` with `flattened.png` replaced by `flat` (or dropped).
+    fn replace_flattened(path: &Path, flat: Option<&[u8]>) {
+        use std::io::Read as _;
+        let bytes = std::fs::read(path).unwrap();
+        let mut src = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
+        let mut out = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        for i in 0..src.len() {
+            let mut e = src.by_index(i).unwrap();
+            let name = e.name().unwrap().into_owned();
+            let mut data = Vec::new();
+            e.read_to_end(&mut data).unwrap();
+            let data = if name == sc_format::FLATTENED {
+                match flat {
+                    Some(f) => f.to_vec(),
+                    None => continue,
+                }
+            } else {
+                data
+            };
+            out.start_file(name, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            out.write_all(&data).unwrap();
+        }
+        std::fs::write(path, out.finish().unwrap().into_inner()).unwrap();
+    }
+
+    #[test]
+    fn exports_render_the_document_when_flattened_png_is_missing_or_broken() {
+        let dir = tempfile::tempdir().unwrap();
+        let w = worker(dir.path());
+        let path = w
+            .run(Job::Capture(capture_job()))
+            .opened
+            .unwrap()
+            .path
+            .unwrap();
+        for flat in [None, Some(&b"not a png"[..])] {
+            replace_flattened(&path, flat);
+            let dest = dir.path().join("out.png");
+            let done = w.run(Job::ExportFile {
+                src: path.clone(),
+                dest: dest.clone(),
+            });
+            assert!(done.message.starts_with("Saved"), "{}", done.message);
+            let img = image::open(&dest).unwrap().to_rgba8();
+            assert_eq!(img.dimensions(), (6, 4));
+            assert_eq!(img.get_pixel(0, 0).0, [9, 8, 7, 255]);
+            let done = w.run(Job::CopyFile(path.clone()));
+            assert_eq!(done.message, "Copied to the clipboard");
+        }
     }
 
     #[test]

@@ -88,7 +88,7 @@ impl Entry {
         if self.window_title.trim().is_empty() {
             &self.name
         } else {
-            &self.window_title
+            self.window_title.trim()
         }
     }
 }
@@ -170,24 +170,69 @@ pub struct Library {
 struct Key {
     /// `name.scln` or `Trash/name.scln`, as the file system spells it.
     rel: String,
-    /// `rel` normalised for comparison: lower-cased on Windows, where names ignore case.
+    /// `rel` normalised for comparison; see [`normalize`].
     norm: String,
     in_trash: bool,
 }
 
-/// `s` as file names compare on this platform.
+/// `s` as file names compare on this platform. On Windows, NTFS compares names by upper-casing
+/// each UTF-16 unit through the volume's table; this approximates that with each character's
+/// simple (one-to-one) upper-case mapping, for characters in the Basic Multilingual Plane only
+/// (NTFS does not fold surrogate pairs). So `ς`, `σ` and `Σ` match and the Kelvin sign does not
+/// match `k`, as on NTFS. The volume's exact table can only be read through Win32 calls, which
+/// this crate does not make; it can differ for a few characters whose case mapping changed
+/// after the volume was formatted.
 fn normalize(s: &str) -> String {
     if cfg!(windows) {
-        s.to_lowercase()
+        s.chars()
+            .map(|c| {
+                if u32::from(c) > 0xFFFF {
+                    return c;
+                }
+                let mut up = c.to_uppercase();
+                match (up.next(), up.next()) {
+                    (Some(u), None) if u32::from(u) <= 0xFFFF => u,
+                    _ => c,
+                }
+            })
+            .collect()
     } else {
         s.to_owned()
     }
 }
 
-/// True when `a` and `b` name the same file as far as names go (case-insensitive on
-/// Windows).
+/// `path` as a comparable string: on Windows without a verbatim (`\\?\`) prefix, with `/` read
+/// as a separator and repeated or trailing separators dropped, then [`normalize`]d.
+fn path_key(path: &Path) -> String {
+    let s = path.to_string_lossy();
+    if !cfg!(windows) {
+        return s.into_owned();
+    }
+    let s = if let Some(unc) = s.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else {
+        s.strip_prefix(r"\\?\").unwrap_or(&s).to_owned()
+    };
+    let s = s.replace('/', r"\");
+    // Repeated separators and a trailing one name the same folder (but keep a UNC `\\`).
+    let (lead, rest) = s.split_at(if s.starts_with(r"\\") { 2 } else { 0 });
+    let mut joined: String = lead.to_owned();
+    joined.push_str(
+        &rest
+            .split('\\')
+            .enumerate()
+            .filter(|(i, c)| *i == 0 || !c.is_empty())
+            .map(|(_, c)| c)
+            .collect::<Vec<_>>()
+            .join(r"\"),
+    );
+    normalize(&joined)
+}
+
+/// True when `a` and `b` name the same file as far as names go: on Windows ignoring case (see
+/// [`normalize`]), a verbatim `\\?\` prefix and the separator spelling (see [`path_key`]).
 pub fn same_path(a: &Path, b: &Path) -> bool {
-    normalize(&a.to_string_lossy()) == normalize(&b.to_string_lossy())
+    path_key(a) == path_key(b)
 }
 
 /// Files the start-up sync may delete (stale temporary files and empty name reservations)
@@ -213,6 +258,11 @@ pub fn normalize_tag(tag: &str) -> Option<String> {
 
 fn tag_key(tag: &str) -> String {
     tag.to_lowercase()
+}
+
+/// The key of `tag` as the index stores it: normalised, then case-folded.
+fn normalized_tag_key(tag: &str) -> Option<String> {
+    normalize_tag(tag).map(|t| tag_key(&t))
 }
 
 fn unix_ns(t: SystemTime) -> i64 {
@@ -615,9 +665,11 @@ impl Library {
         sql.push_str(match q.sort {
             Sort::Newest => " ORDER BY c.captured_at DESC, c.name DESC",
             Sort::Oldest => " ORDER BY c.captured_at ASC, c.name ASC",
-            Sort::Name => " ORDER BY lower(c.window_title || c.name) ASC, c.captured_at DESC",
+            // Sorted below, on the displayed name with Unicode case folding, which SQLite's
+            // `lower` (ASCII only) cannot do; the limit is applied after that.
+            Sort::Name => " ORDER BY c.captured_at DESC",
         });
-        if let Some(limit) = q.limit {
+        if let Some(limit) = q.limit.filter(|_| q.sort != Sort::Name) {
             args.push(Value::Integer(i64::try_from(limit).unwrap_or(i64::MAX)));
             let _ = write!(sql, " LIMIT ?{}", args.len());
         }
@@ -645,14 +697,20 @@ impl Library {
                 },
             ))
         })?;
-        let mut ids = Vec::new();
-        let mut out = Vec::new();
+        let mut found = Vec::new();
         for row in rows {
             let (id, rel, mut e) = row?;
             e.path = self.path_of(&rel);
-            ids.push(id);
-            out.push(e);
+            found.push((id, e));
         }
+        if q.sort == Sort::Name {
+            // Stable, so equal names stay newest first.
+            found.sort_by_cached_key(|(_, e)| e.title().to_lowercase());
+            if let Some(limit) = q.limit {
+                found.truncate(limit);
+            }
+        }
+        let (ids, mut out): (Vec<i64>, Vec<Entry>) = found.into_iter().unzip();
         // Tags in a few batched queries rather than one per capture.
         let mut tags: std::collections::HashMap<i64, Vec<String>> =
             std::collections::HashMap::new();
@@ -743,20 +801,32 @@ impl Library {
         let Some(tag) = normalize_tag(tag) else {
             return self.update(path, |_| {});
         };
+        let key = tag_key(&tag);
         self.update(path, |m| {
-            if !m.tags.iter().any(|t| tag_key(t) == tag_key(&tag)) {
+            if !m
+                .tags
+                .iter()
+                .any(|t| normalized_tag_key(t).as_ref() == Some(&key))
+            {
                 m.tags.push(tag);
             }
         })
     }
 
-    /// Removes `tag`, compared case-insensitively.
+    /// Removes `tag`, compared as the library lists tags: normalised (see [`normalize_tag`])
+    /// and case-insensitively, so a tag written into the file with odd spacing (by another
+    /// build or by hand) can be removed by the name the library shows.
     ///
     /// # Errors
     /// When the file cannot be updated.
     pub fn remove_tag(&self, path: &Path, tag: &str) -> Result<Metadata> {
-        let key = tag_key(tag.trim());
-        self.update(path, |m| m.tags.retain(|t| tag_key(t.trim()) != key))
+        let Some(key) = normalized_tag_key(tag) else {
+            return self.update(path, |_| {});
+        };
+        self.update(path, |m| {
+            m.tags
+                .retain(|t| normalized_tag_key(t).as_ref() != Some(&key));
+        })
     }
 
     /// Marks or unmarks a favourite.
@@ -795,10 +865,20 @@ impl Library {
             return Ok(path.to_path_buf());
         }
         let dest = self.move_to(path, &self.trash_dir())?;
-        let touched = std::fs::OpenOptions::new()
-            .write(true)
-            .open(&dest)
-            .and_then(|f| f.set_modified(SystemTime::now()));
+        // Retried briefly: a virus scanner or the indexer may hold the just-moved file.
+        let mut touched = Ok(());
+        for attempt in 0..5_u64 {
+            if attempt > 0 {
+                std::thread::sleep(Duration::from_millis(50 * attempt));
+            }
+            touched = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&dest)
+                .and_then(|f| f.set_modified(SystemTime::now()));
+            if touched.is_ok() {
+                break;
+            }
+        }
         if let Err(e) = touched {
             tracing::warn!(path = %dest.display(), error = %e, "could not stamp the trash time; moving it back");
             match self.move_to(&dest, &self.root.clone()) {
@@ -834,8 +914,14 @@ impl Library {
 
     /// Deletes captures that have been in the trash for more than [`TRASH_DAYS`] days: both the
     /// time the index recorded and the file's modification time (stamped when it was trashed)
-    /// must be that old, so a skewed clock, a future time or a file dropped into the trash by
-    /// another program never purges early. Returns how many were deleted.
+    /// must be that old. So a file dropped into the trash by another program (with an old
+    /// modification time) or a capture trashed before an index rebuild waits the full 30 days
+    /// from when the index first saw it, and a modification time in the future never purges.
+    /// Both times come from the system clock, though: a clock set weeks ahead purges early.
+    ///
+    /// Files in the trash that cannot be read as captures are not indexed, so they have no
+    /// recorded trash time: they are never deleted here (they may not be ours) and are
+    /// logged instead, for the user to remove. Returns how many captures were deleted.
     ///
     /// # Errors
     /// On database errors; files that cannot be deleted are logged and skipped.
@@ -860,7 +946,10 @@ impl Library {
                 continue;
             }
             // Make sure the index knows the file (a new one counts as trashed now).
-            self.refresh(&path)?;
+            if self.refresh(&path)? == Refresh::Failed {
+                tracing::warn!(path = %path.display(), "an unreadable file in the trash is never purged; delete it by hand");
+                continue;
+            }
             let trashed_at: Option<i64> = self
                 .conn()
                 .query_row(

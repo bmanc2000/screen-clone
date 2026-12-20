@@ -63,6 +63,12 @@ const MIGRATIONS: &[&str] = &[
         PRIMARY KEY (capture_id, tag_key)
     );
     CREATE INDEX tags_by_key ON tags (tag_key);",
+    // 2 → 3: path keys are upper-cased per character, as NTFS compares names, instead of
+    // lower-cased. Old keys would no longer match, so the rows are dropped and the next sync
+    // reads every file again (captures in the trash count from then, which only delays their
+    // purge).
+    "DELETE FROM tags;
+    DELETE FROM captures;",
 ];
 
 /// The schema version this build writes.

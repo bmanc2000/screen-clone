@@ -3878,6 +3878,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "tray-icon",
+ "zip",
 ]
 
 [[package]]
