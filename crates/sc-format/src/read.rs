@@ -376,7 +376,8 @@ pub fn read_thumbnail(path: &Path) -> Result<Option<Vec<u8>>> {
 }
 
 /// The current render (`flattened.png`), decoded, or `None` if the file has none or its size
-/// does not fit the document's canvas (it is no larger: a crop only makes it smaller): it is a
+/// does not fit what the document renders to (the canvas, or the document's output size when
+/// its image size or effects make that larger, both range-checked in `sc-core`): it is a
 /// cache, so callers render the document instead. The size is checked from the PNG header
 /// before decoding, so a crafted file cannot claim a huge render in a small document.
 ///
@@ -386,14 +387,15 @@ pub fn read_thumbnail(path: &Path) -> Result<Option<Vec<u8>>> {
 pub fn read_flattened(path: &Path) -> Result<Option<RgbaImage>> {
     let mut a = open(path)?;
     a.manifest()?;
-    let canvas = a.document()?.0.canvas;
+    let doc = a.document()?.0;
+    let (canvas, out) = (doc.canvas, doc.output_size());
     let Some(bytes) = a.read(FLATTENED, MAX_IMAGE_BYTES)? else {
         return Ok(None);
     };
     match decode_png(
         FLATTENED,
         &bytes,
-        Fit::Within((canvas.width, canvas.height)),
+        Fit::Within((canvas.width.max(out.width), canvas.height.max(out.height))),
     ) {
         Ok(img) => Ok(Some(img)),
         Err(FormatError::SizeMismatch { found, expected }) => {

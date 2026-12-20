@@ -1,10 +1,11 @@
 //! Drawing one annotation object onto a pixmap.
 
-use sc_core::{Color, LineCap, Object, ObjectKind, Point, Rect, ShapeKind, Style};
+use sc_core::{Color, LineCap, Object, ObjectKind, Point, Rect, ShapeKind, StepSequence, Style};
 use tiny_skia::{
     BlendMode, FillRule, LineJoin, Paint, Path, PathBuilder, Pixmap, Stroke, StrokeDash, Transform,
 };
 
+use crate::redact::{self, Sources};
 use crate::text::{FontBook, Layout};
 
 /// Extra width of the outline drawn under a stroke, in px (2 px on each side).
@@ -46,6 +47,9 @@ struct Parts {
     fills: Vec<Path>,
 }
 
+/// Padding between a callout's bubble and its text, in px.
+pub const CALLOUT_PADDING: f32 = 12.0;
+
 /// Draws `object` onto `pixmap`. `ts` maps document pixels to pixmap pixels.
 /// `scratch` holds a pixmap of the same size, created on first use by an object with opacity
 /// below 1 and reused after that.
@@ -55,8 +59,18 @@ pub fn object(
     o: &Object,
     ts: Transform,
     fonts: &FontBook,
+    src: &Sources,
 ) {
     if o.hidden {
+        return;
+    }
+    // Redaction is always opaque, so a faded blur can never show the pixels it hides; the
+    // spotlight carries its own strength.
+    if matches!(
+        o.kind,
+        ObjectKind::Blur { .. } | ObjectKind::Spotlight { .. }
+    ) {
+        draw(pixmap, o, ts, fonts, src);
         return;
     }
     let opacity = o.style.opacity.clamp(0.0, 1.0);
@@ -64,7 +78,7 @@ pub fn object(
         return;
     }
     if opacity >= 1.0 {
-        draw(pixmap, o, ts, fonts);
+        draw(pixmap, o, ts, fonts, src);
         return;
     }
     // Draw opaque onto the scratch layer, then composite it once, so overlapping parts
@@ -76,7 +90,7 @@ pub fn object(
     let Some(scratch) = scratch.as_mut() else {
         return;
     };
-    draw(scratch, o, ts, fonts);
+    draw(scratch, o, ts, fonts, src);
     let blend = if matches!(o.kind, ObjectKind::Highlight { .. }) {
         BlendMode::Multiply
     } else {
@@ -96,7 +110,7 @@ pub fn object(
     );
 }
 
-fn draw(pm: &mut Pixmap, o: &Object, ts: Transform, fonts: &FontBook) {
+fn draw(pm: &mut Pixmap, o: &Object, ts: Transform, fonts: &FontBook, src: &Sources) {
     let s = &o.style;
     match &o.kind {
         ObjectKind::Arrow {
@@ -123,18 +137,8 @@ fn draw(pm: &mut Pixmap, o: &Object, ts: Transform, fonts: &FontBook) {
             vector(pm, s, &parts, ts, true);
         }
         ObjectKind::Pen { points } => {
-            let mut pb = PathBuilder::new();
-            if let Some(first) = points.first() {
-                pb.move_to(first.x, first.y);
-                for p in &points[1..] {
-                    pb.line_to(p.x, p.y);
-                }
-                if points.len() == 1 {
-                    pb.line_to(first.x + 0.01, first.y);
-                }
-            }
             let parts = Parts {
-                strokes: pb.finish().into_iter().collect(),
+                strokes: pen_path(points).into_iter().collect(),
                 ..Parts::default()
             };
             vector(pm, s, &parts, ts, true);
@@ -147,8 +151,158 @@ fn draw(pm: &mut Pixmap, o: &Object, ts: Transform, fonts: &FontBook) {
             }
         }
         ObjectKind::Text { rect, text } => text_block(pm, s, *rect, text, ts, fonts),
-        // Implemented in milestone M4; until then they show where they are.
-        _ => placeholder(pm, o.bounds(), ts),
+        ObjectKind::Callout { rect, text, tail } => callout(pm, s, *rect, text, *tail, ts, fonts),
+        ObjectKind::Step {
+            center,
+            value,
+            sequence,
+        } => step(pm, o, *center, *value, *sequence, ts, fonts),
+        ObjectKind::Blur { .. } => {
+            if !redact::blur(pm, o, ts, src) {
+                placeholder(pm, o.bounds(), ts);
+            }
+        }
+        ObjectKind::Magnify { .. } => {
+            if !redact::magnify(pm, o, ts, src) {
+                placeholder(pm, o.bounds(), ts);
+            }
+        }
+        ObjectKind::Spotlight { .. } => redact::spotlight(pm, o, ts, src),
+        // Bitmaps (the captured cursor) are not drawn yet; they show where they are.
+        ObjectKind::Image { .. } => placeholder(pm, o.bounds(), ts),
+    }
+}
+
+/// A freehand stroke, smoothed: quadratic curves through the midpoints of its points.
+fn pen_path(points: &[Point]) -> Option<Path> {
+    let first = points.first()?;
+    let mut pb = PathBuilder::new();
+    pb.move_to(first.x, first.y);
+    match points {
+        [_] => pb.line_to(first.x + 0.01, first.y),
+        [_, b] => pb.line_to(b.x, b.y),
+        _ => {
+            for w in points.windows(2).skip(1) {
+                let (c, n) = (w[0], w[1]);
+                pb.quad_to(c.x, c.y, f32::midpoint(c.x, n.x), f32::midpoint(c.y, n.y));
+            }
+            let last = points[points.len() - 1];
+            pb.line_to(last.x, last.y);
+        }
+    }
+    pb.finish()
+}
+
+/// The bubble of a callout: its rounded box plus a wedge from the box's centre to `tail`,
+/// as one path (both wound the same way, so the overlap fills once).
+pub fn callout_path(rect: Rect, tail: Point) -> Option<Path> {
+    let radius = 10.0_f32.min(rect.width / 2.0).min(rect.height / 2.0);
+    let mut pb = PathBuilder::new();
+    let body = rounded_rect(rect, radius)?;
+    pb.push_path(&body);
+    let c = Point::new(rect.x + rect.width / 2.0, rect.y + rect.height / 2.0);
+    if !rect.contains(tail)
+        && let Some((ux, uy)) = unit(c, tail)
+    {
+        let half = (rect.width.min(rect.height) * 0.18).clamp(5.0, 24.0);
+        let (a, b) = (
+            Point::new(c.x - uy * half, c.y + ux * half),
+            Point::new(c.x + uy * half, c.y - ux * half),
+        );
+        // The rounded box runs clockwise on screen (y down); wind the wedge the same way.
+        let cross = (b.x - a.x) * (tail.y - a.y) - (b.y - a.y) * (tail.x - a.x);
+        let (a, b) = if cross > 0.0 { (a, b) } else { (b, a) };
+        pb.move_to(a.x, a.y);
+        pb.line_to(b.x, b.y);
+        pb.line_to(tail.x, tail.y);
+        pb.close();
+    }
+    pb.finish()
+}
+
+fn callout(
+    pm: &mut Pixmap,
+    s: &Style,
+    rect: Rect,
+    text: &str,
+    tail: Point,
+    ts: Transform,
+    fonts: &FontBook,
+) {
+    let Some(path) = callout_path(rect, tail) else {
+        return;
+    };
+    if s.shadow {
+        let sts = ts.pre_translate(SHADOW_OFFSET, SHADOW_OFFSET);
+        pm.fill_path(&path, &paint(SHADOW), FillRule::Winding, sts, None);
+    }
+    // The edge is stroked at twice its width under the fill, so only its outer half shows and
+    // the wedge's inner lines are covered.
+    if let Some(edge) = s.outline
+        && s.stroke_width > 0.0
+    {
+        pm.stroke_path(&path, &paint(edge), &stroke(s.stroke_width * 2.0), ts, None);
+    }
+    if s.fill.a > 0 {
+        pm.fill_path(&path, &paint(s.fill), FillRule::Winding, ts, None);
+    }
+    let inner = Rect::new(
+        rect.x + CALLOUT_PADDING,
+        rect.y + CALLOUT_PADDING,
+        (rect.width - 2.0 * CALLOUT_PADDING).max(1.0),
+        (rect.height - 2.0 * CALLOUT_PADDING).max(1.0),
+    );
+    let plain = Style {
+        fill: Color::TRANSPARENT,
+        shadow: false,
+        ..s.clone()
+    };
+    text_block(pm, &plain, inner, text, ts, fonts);
+}
+
+/// A step badge: a disc in the stroke colour with its label in white or black, whichever
+/// reads better.
+#[allow(clippy::many_single_char_names)]
+fn step(
+    pm: &mut Pixmap,
+    o: &Object,
+    center: Point,
+    value: u32,
+    sequence: StepSequence,
+    ts: Transform,
+    fonts: &FontBook,
+) {
+    let s = &o.style;
+    let r = o.step_diameter() / 2.0;
+    let Some(disc) = PathBuilder::from_circle(center.x, center.y, r) else {
+        return;
+    };
+    if s.shadow {
+        let sts = ts.pre_translate(SHADOW_OFFSET * 0.6, SHADOW_OFFSET * 0.6);
+        pm.fill_path(&disc, &paint(SHADOW), FillRule::Winding, sts, None);
+    }
+    if let Some(c) = s.outline {
+        pm.stroke_path(&disc, &paint(c), &stroke(OUTLINE_EXTRA), ts, None);
+    }
+    pm.fill_path(&disc, &paint(s.stroke), FillRule::Winding, ts, None);
+    let luma = 0.299 * f32::from(s.stroke.r)
+        + 0.587 * f32::from(s.stroke.g)
+        + 0.114 * f32::from(s.stroke.b);
+    let ink = if luma > 165.0 {
+        Color::rgb(0x11, 0x11, 0x11)
+    } else {
+        Color::WHITE
+    };
+    let label = sequence.label(value);
+    let size = s.font_size.max(1.0) * if label.chars().count() > 2 { 0.75 } else { 1.0 };
+    let layout = Layout::new(fonts, &s.font_family, s.bold, size, &label, f32::MAX);
+    let (w, h) = layout.size();
+    if let Some(path) = layout.path(center.x - w / 2.0, center.y - h / 2.0) {
+        let p = paint(ink);
+        pm.fill_path(&path, &p, FillRule::Winding, ts, None);
+        if layout.fake_bold() {
+            pm.stroke_path(&path, &p, &stroke(size * 0.04), ts, None);
+        }
     }
 }
 

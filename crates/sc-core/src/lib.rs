@@ -5,15 +5,19 @@
 //! describes them, so it builds and tests anywhere.
 
 pub mod command;
+pub mod effects;
 pub mod geometry;
 pub mod object;
+pub mod slot;
 pub mod style;
 
 use serde::{Deserialize, Serialize};
 
 pub use command::{Command, CommandError, History};
+pub use effects::{Border, Effects, Padding, Shadow, TornEdge};
 pub use geometry::{Point, Rect, Size};
 pub use object::{Object, ObjectId, ObjectKind, ShapeKind, StepSequence};
+pub use slot::StyleSlot;
 pub use style::{Color, LineCap, ParseColorError, Style};
 
 /// Major version of the `document.json` layout. Readers reject a higher major version.
@@ -67,6 +71,8 @@ pub enum ValidationError {
     BadCrop,
     #[error("scale factor must be a positive finite number, got {0}")]
     BadScale(f32),
+    #[error("an effect or the image size is out of range")]
+    BadEffects,
 }
 
 /// One capture and its annotations.
@@ -91,6 +97,14 @@ pub struct Document {
     /// Objects in z-order, back to front.
     #[serde(default)]
     pub objects: Vec<Object>,
+    /// Border, padding, torn edge and shadow, applied on export. Added in M4 within format
+    /// version 1 (older builds ignore it).
+    #[serde(default, skip_serializing_if = "Effects::is_none")]
+    pub effects: Effects,
+    /// Output scale ("Image size"): the export is the visible area times this factor. `None`
+    /// is 1. Added in M4 within format version 1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scale: Option<f32>,
     /// Objects of a type this build does not know, from a newer app of the same major version.
     /// Kept as JSON and written back on save, after the known objects, so nothing is lost.
     #[serde(
@@ -148,6 +162,10 @@ struct RawDocument {
     #[serde(default)]
     objects: Vec<serde_json::Value>,
     #[serde(default)]
+    effects: Effects,
+    #[serde(default)]
+    scale: Option<f32>,
+    #[serde(default)]
     unknown_objects: Vec<serde_json::Value>,
 }
 
@@ -173,6 +191,8 @@ impl Document {
             canvas: raw.canvas,
             crop: raw.crop,
             objects,
+            effects: raw.effects,
+            scale: raw.scale,
             unknown_objects,
             metadata: Metadata::default(),
         };
@@ -223,7 +243,25 @@ impl Document {
         if !(s.is_finite() && s > 0.0) {
             return Err(ValidationError::BadScale(s));
         }
+        if !self.frame_is_valid() {
+            return Err(ValidationError::BadEffects);
+        }
         Ok(())
+    }
+
+    /// True when the effects and output scale are within their limits: an upscale may not take
+    /// the whole canvas past [`effects::MAX_OUTPUT_SIDE`] or [`effects::MAX_OUTPUT_PIXELS`]
+    /// (checked against the canvas, so no crop can make it invalid later).
+    pub fn frame_is_valid(&self) -> bool {
+        self.effects.is_valid()
+            && self.scale.is_none_or(|s| {
+                effects::valid_scale(s)
+                    && (s <= 1.0
+                        || effects::output_fits(
+                            u64::from(effects::scaled(self.canvas.width, s)),
+                            u64::from(effects::scaled(self.canvas.height, s)),
+                        ))
+            })
     }
 }
 
@@ -251,9 +289,49 @@ impl Document {
             canvas,
             crop: None,
             objects: Vec::new(),
+            effects: Effects::default(),
+            scale: None,
             unknown_objects: Vec::new(),
             metadata: Metadata::default(),
         }
+    }
+
+    /// The visible area in whole pixels `(x, y, width, height)`: the visible rectangle
+    /// rounded outwards and clipped to the canvas.
+    #[allow(
+        clippy::cast_precision_loss,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss
+    )]
+    pub fn visible_pixels(&self) -> (u32, u32, u32, u32) {
+        let r = self.visible_rect();
+        let (cw, ch) = (self.canvas.width as f32, self.canvas.height as f32);
+        let x0 = r.x.floor().clamp(0.0, cw);
+        let y0 = r.y.floor().clamp(0.0, ch);
+        let x1 = r.right().ceil().clamp(0.0, cw);
+        let y1 = r.bottom().ceil().clamp(0.0, ch);
+        (x0 as u32, y0 as u32, (x1 - x0) as u32, (y1 - y0) as u32)
+    }
+
+    /// The visible area's size after the output [`scale`](Self::scale).
+    pub fn scaled_size(&self) -> Size {
+        let (_, _, w, h) = self.visible_pixels();
+        match self.scale {
+            Some(s) if (s - 1.0).abs() > f32::EPSILON => {
+                Size::new(effects::scaled(w, s), effects::scaled(h, s))
+            }
+            _ => Size::new(w, h),
+        }
+    }
+
+    /// The size of the exported image: the scaled visible area plus the effects' margins.
+    pub fn output_size(&self) -> Size {
+        let size = self.scaled_size();
+        let [top, right, bottom, left] = self.effects.margins();
+        Size::new(
+            size.width.saturating_add(left).saturating_add(right),
+            size.height.saturating_add(top).saturating_add(bottom),
+        )
     }
 
     /// The visible area: the crop clamped to the canvas, or the whole canvas.
@@ -434,6 +512,42 @@ mod tests {
         let old = Document::from_json(r#"{"canvas":{"width":10,"height":10}}"#).unwrap();
         assert!(old.id.is_none() && !old.same_identity(&old.clone()));
         assert!(!old.to_json().unwrap().contains("\"id\""));
+    }
+
+    #[test]
+    fn effects_and_scale_round_trip_and_are_checked() {
+        let mut d = doc();
+        assert!(!d.to_json().unwrap().contains("effects"));
+        d.scale = Some(0.5);
+        d.effects.border = Some(Border {
+            width: 3,
+            color: Color::BLACK,
+        });
+        let back = Document::from_json(&d.to_json().unwrap()).unwrap();
+        assert_eq!(back, d);
+        assert_eq!(d.scaled_size(), Size::new(50, 25));
+        assert_eq!(d.output_size(), Size::new(56, 31));
+        // Old files without the fields read as no effects.
+        let old = Document::from_json(r#"{"canvas":{"width":10,"height":10}}"#).unwrap();
+        assert!(old.effects.is_none() && old.scale.is_none());
+        for bad in [
+            r#"{"canvas":{"width":10,"height":10},"scale":0}"#,
+            r#"{"canvas":{"width":10000,"height":10000},"scale":8}"#,
+            r##"{"canvas":{"width":10,"height":10},"effects":{"border":{"width":99999,"color":"#000000"}}}"##,
+            r#"{"canvas":{"width":10,"height":10},"effects":{"shadow":{"blur":-1}}}"#,
+        ] {
+            assert!(Document::from_json(bad).is_err(), "{bad}");
+        }
+        // A large canvas without an upscale stays valid.
+        let big = Document::from_json(r#"{"canvas":{"width":30000,"height":100},"scale":0.5}"#);
+        assert!(big.is_ok());
+    }
+
+    #[test]
+    fn visible_pixels_round_outwards() {
+        let mut d = doc();
+        d.crop = Some(Rect::new(1.5, 2.2, 10.0, 3.0));
+        assert_eq!(d.visible_pixels(), (1, 2, 11, 4));
     }
 
     #[test]

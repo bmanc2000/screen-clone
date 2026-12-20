@@ -16,6 +16,8 @@ pub enum Handle {
     End,
     /// The bend point of an arrow (its curve's midpoint).
     Bend,
+    /// The tip of a callout's tail.
+    Tail,
 }
 
 impl Handle {
@@ -45,21 +47,28 @@ pub fn handles(o: &Object) -> Vec<(Handle, Point)> {
         ],
         ObjectKind::Line { start, end } => vec![(Handle::Start, *start), (Handle::End, *end)],
         ObjectKind::Step { .. } => Vec::new(),
-        _ => {
-            let b = o.bounds();
-            Handle::BOX
-                .iter()
-                .map(|h| {
-                    let Handle::Box { x, y } = *h else {
-                        unreachable!()
-                    };
-                    let px = b.x + b.width * f32::from(x + 1) / 2.0;
-                    let py = b.y + b.height * f32::from(y + 1) / 2.0;
-                    (*h, Point::new(px, py))
-                })
-                .collect()
+        ObjectKind::Callout { rect, tail, .. } => {
+            let mut v = box_handles(*rect);
+            v.push((Handle::Tail, *tail));
+            v
         }
+        _ => box_handles(o.bounds()),
     }
+}
+
+/// The eight handles around `b`.
+fn box_handles(b: Rect) -> Vec<(Handle, Point)> {
+    Handle::BOX
+        .iter()
+        .map(|h| {
+            let Handle::Box { x, y } = *h else {
+                unreachable!()
+            };
+            let px = b.x + b.width * f32::from(x + 1) / 2.0;
+            let py = b.y + b.height * f32::from(y + 1) / 2.0;
+            (*h, Point::new(px, py))
+        })
+        .collect()
 }
 
 /// The point halfway along a straight or quadratic arrow.
@@ -95,6 +104,11 @@ pub fn drag_handle(origin: &Object, handle: Handle, p: Point) -> Object {
                 2.0 * p.y - f32::midpoint(start.y, end.y),
             ));
         }
+        (ObjectKind::Callout { tail, .. }, Handle::Tail) => *tail = p,
+        (ObjectKind::Callout { rect, .. }, Handle::Box { x, y }) => {
+            // The bubble resizes; the tail stays where it points.
+            *rect = moved_box(*rect, x, y, p);
+        }
         (_, Handle::Box { x, y }) => {
             let b = origin.bounds();
             let (mut x0, mut y0, mut x1, mut y1) = (b.x, b.y, b.right(), b.bottom());
@@ -115,6 +129,22 @@ pub fn drag_handle(origin: &Object, handle: Handle, p: Point) -> Object {
     o
 }
 
+/// `b` with the edges a box handle `(x, y)` names moved to `p`.
+fn moved_box(b: Rect, x: i8, y: i8, p: Point) -> Rect {
+    let (mut x0, mut y0, mut x1, mut y1) = (b.x, b.y, b.right(), b.bottom());
+    match x {
+        -1 => x0 = p.x,
+        1 => x1 = p.x,
+        _ => {}
+    }
+    match y {
+        -1 => y0 = p.y,
+        1 => y1 = p.y,
+        _ => {}
+    }
+    Rect::from_points(Point::new(x0, y0), Point::new(x1, y1))
+}
+
 /// Distance from `p` to the segment `a`–`b`.
 fn segment_distance(p: Point, a: Point, b: Point) -> f32 {
     let (dx, dy) = (b.x - a.x, b.y - a.y);
@@ -127,8 +157,18 @@ fn segment_distance(p: Point, a: Point, b: Point) -> f32 {
     (p.x - (a.x + t * dx)).hypot(p.y - (a.y + t * dy))
 }
 
-/// Whether `p` is on `o`, with `tol` document pixels of slack. Lines and arrows are hit along
-/// their stroke; everything else anywhere inside its bounds.
+fn grown(r: Rect, by: f32) -> Rect {
+    Rect {
+        x: r.x - by,
+        y: r.y - by,
+        width: (r.width + 2.0 * by).max(0.0),
+        height: (r.height + 2.0 * by).max(0.0),
+    }
+}
+
+/// Whether `p` is on `o`, with `tol` document pixels of slack. Lines, arrows and pen strokes
+/// are hit along their stroke, steps on their disc, callouts on the bubble or tail,
+/// spotlights on their edge; everything else anywhere inside its bounds.
 pub fn hits(o: &Object, p: Point, tol: f32) -> bool {
     let reach = o.style.stroke_width / 2.0 + tol;
     match &o.kind {
@@ -155,6 +195,25 @@ pub fn hits(o: &Object, p: Point, tol: f32) -> bool {
         }
         ObjectKind::Arrow { start, end, .. } | ObjectKind::Line { start, end } => {
             segment_distance(p, *start, *end) <= reach
+        }
+        ObjectKind::Pen { points } => match points.as_slice() {
+            [] => false,
+            [a] => segment_distance(p, *a, *a) <= reach,
+            pts => pts
+                .windows(2)
+                .any(|w| segment_distance(p, w[0], w[1]) <= reach),
+        },
+        ObjectKind::Step { center, .. } => {
+            (p.x - center.x).hypot(p.y - center.y) <= o.step_diameter() / 2.0 + tol
+        }
+        ObjectKind::Callout { rect, tail, .. } => {
+            let c = Point::new(rect.x + rect.width / 2.0, rect.y + rect.height / 2.0);
+            grown(*rect, tol).contains(p) || segment_distance(p, c, *tail) <= tol + 6.0
+        }
+        // Only a spotlight's edge picks it, so what it highlights stays clickable.
+        ObjectKind::Spotlight { rect, .. } => {
+            let edge = tol + 4.0;
+            grown(*rect, edge).contains(p) && !grown(*rect, -edge).contains(p)
         }
         _ => {
             let b = o.bounds();

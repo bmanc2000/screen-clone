@@ -5,6 +5,7 @@
 //! that exports), into a texture laid over the base image, so the canvas matches the export.
 
 mod canvas;
+mod icons;
 mod properties;
 pub mod state;
 pub mod view;
@@ -91,6 +92,8 @@ struct OpenImage {
     version: Option<String>,
     /// The image premultiplied, for rendering canvas tiles. `None` only for an empty image.
     pixels: Option<sc_render::Pixmap>,
+    /// Redactions computed from `pixels`, kept between renders.
+    patches: sc_render::Patches,
     name: String,
     generation: u64,
     base: TextureHandle,
@@ -228,6 +231,7 @@ impl Editor {
             path,
             version,
             pixels,
+            patches: sc_render::Patches::default(),
             name,
             generation: self.generation,
             base,
@@ -481,14 +485,9 @@ impl Editor {
                 zoom_to = Some(1.0);
             }
             for tool in Tool::ALL {
-                let key = match tool.shortcut() {
-                    'V' => Key::V,
-                    'A' => Key::A,
-                    'R' => Key::R,
-                    'T' => Key::T,
-                    _ => Key::X,
-                };
-                if i.consume_key(Modifiers::NONE, key) {
+                if let Some(key) = Key::from_name(&tool.shortcut().to_string())
+                    && i.consume_key(Modifiers::NONE, key)
+                {
                     st.set_tool(tool);
                 }
             }
@@ -638,13 +637,7 @@ impl Editor {
         ui.vertical_centered(|ui| {
             ui.spacing_mut().item_spacing.y = 6.0;
             for tool in Tool::ALL {
-                let icon = match tool {
-                    Tool::Select => Icon::Select,
-                    Tool::Arrow => Icon::Arrow,
-                    Tool::Shape => Icon::Shape,
-                    Tool::Text => Icon::Text,
-                    Tool::Crop => Icon::Crop,
-                };
+                let icon = tool_icon(tool);
                 let label = format!("{} ({})", tool.label(), tool.shortcut());
                 if icon_button(ui, icon, &label, 40.0, open.state.tool() == tool).clicked() {
                     open.state.set_tool(tool);
@@ -708,6 +701,25 @@ impl Editor {
                     });
                 });
         });
+    }
+}
+
+/// The rail icon for `tool`.
+pub fn tool_icon(tool: Tool) -> Icon {
+    match tool {
+        Tool::Select => Icon::Select,
+        Tool::Arrow => Icon::Arrow,
+        Tool::Shape => Icon::Shape,
+        Tool::Text => Icon::Text,
+        Tool::Callout => Icon::Callout,
+        Tool::Step => Icon::Step,
+        Tool::Highlight => Icon::Highlight,
+        Tool::Blur => Icon::Blur,
+        Tool::Spotlight => Icon::Spotlight,
+        Tool::Magnify => Icon::Magnify,
+        Tool::Pen => Icon::Pen,
+        Tool::Crop => Icon::Crop,
+        Tool::Picker => Icon::Picker,
     }
 }
 

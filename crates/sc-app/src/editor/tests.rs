@@ -372,6 +372,7 @@ fn layer_timing() {
             start.elapsed().as_secs_f64() * 1000.0 / 5.0
         );
     };
+    let patches = sc_render::Patches::default();
     let upload = |pm: &sc_render::Pixmap| {
         let _ = egui::ColorImage::from_rgba_premultiplied(
             [pm.width() as usize, pm.height() as usize],
@@ -379,20 +380,60 @@ fn layer_timing() {
         );
     };
     time("before: full-res layer of every object per move", &|| {
-        let pm = sc_render::render_region(&doc, &pixels, full, 1.0, &fonts, &|_| true).unwrap();
+        let pm = sc_render::render_region(&doc, &pixels, full, 1.0, &fonts, &patches, &|_| true)
+            .unwrap();
         upload(&pm);
     });
     let active = &doc.objects[15];
     let around = PixelRect::covering(sc_render::paint_bounds(active), w, h).unwrap();
     time("after: tile around the dragged object per move", &|| {
-        let pm = sc_render::render_region(&doc, &pixels, around, 1.0, &fonts, &|_| true).unwrap();
+        let pm = sc_render::render_region(&doc, &pixels, around, 1.0, &fonts, &patches, &|_| true)
+            .unwrap();
         upload(&pm);
     });
     time(
         "after: static layer at fit zoom (0.25), once per drag",
         &|| {
             let pm =
-                sc_render::render_region(&doc, &pixels, full, 0.25, &fonts, &|_| true).unwrap();
+                sc_render::render_region(&doc, &pixels, full, 0.25, &fonts, &patches, &|_| true)
+                    .unwrap();
+            upload(&pm);
+        },
+    );
+    // A large blur (a quarter of the image) and a magnifier: computed once, then cached.
+    let mut blurred = doc.clone();
+    blurred
+        .objects
+        .push(sc_core::Object::new(sc_core::ObjectKind::Blur {
+            rect: sc_core::Rect::new(100.0, 100.0, 1920.0, 1080.0),
+            radius: 24.0,
+            pixelate: false,
+        }));
+    blurred
+        .objects
+        .push(sc_core::Object::new(sc_core::ObjectKind::Magnify {
+            source: sc_core::Rect::new(500.0, 500.0, 200.0, 120.0),
+            rect: sc_core::Rect::new(2500.0, 400.0, 600.0, 360.0),
+            circle: true,
+        }));
+    time(
+        "blur 1920×1080 r24, not cached (static layer at 0.25)",
+        &|| {
+            let fresh = sc_render::Patches::default();
+            let pm =
+                sc_render::render_region(&blurred, &pixels, full, 0.25, &fonts, &fresh, &|_| true)
+                    .unwrap();
+            upload(&pm);
+        },
+    );
+    time(
+        "blur 1920×1080 r24, cached (static layer at 0.25)",
+        &|| {
+            let pm =
+                sc_render::render_region(&blurred, &pixels, full, 0.25, &fonts, &patches, &|_| {
+                    true
+                })
+                .unwrap();
             upload(&pm);
         },
     );

@@ -63,6 +63,10 @@ impl Editor {
                 && let Some(p) = ui.input(|i| i.pointer.press_origin())
             {
                 open.state.pointer_down(doc_at(p), m.px());
+                if let Some(at) = open.state.take_pick() {
+                    let color = pixel_at(&open.image, at);
+                    open.state.apply_pick(color);
+                }
             }
             if resp.dragged_by(PointerButton::Primary)
                 && let Some(p) = latest
@@ -85,7 +89,11 @@ impl Editor {
             } else {
                 egui::CursorIcon::Grab
             });
-        } else if matches!(open.state.tool(), Tool::Arrow | Tool::Shape | Tool::Crop)
+        } else if (open.state.tool().draws_by_drag()
+            || matches!(
+                open.state.tool(),
+                Tool::Crop | Tool::Pen | Tool::Step | Tool::Picker
+            ))
             && resp.hovered()
         {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
@@ -126,7 +134,7 @@ impl Editor {
                 &mut self.layers,
                 ui.ctx(),
                 &open.state,
-                pixels,
+                (pixels, &open.patches),
                 &self.fonts,
                 layer_scale(m.physical_zoom()),
                 active,
@@ -141,6 +149,26 @@ impl Editor {
                 m.rect_to_screen(layer.area),
                 Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)),
                 Color32::WHITE,
+            );
+        }
+
+        if let Some((points, style)) = open.state.pen_preview() {
+            let pts: Vec<Pos2> = points
+                .iter()
+                .map(|p| m.to_screen(super::view::pos(*p)))
+                .collect();
+            let width = (style.stroke_width * m.zoom).max(1.0);
+            painter.add(egui::Shape::line(
+                pts,
+                Stroke::new(width, c32(style.stroke).gamma_multiply(style.opacity)),
+            ));
+        }
+        if let Some(r) = open.state.callout_draft() {
+            painter.rect_stroke(
+                m.rect_to_screen(super::view::rect(r)),
+                CornerRadius::same(6),
+                Stroke::new(1.5, t.accent),
+                StrokeKind::Middle,
             );
         }
 
@@ -180,7 +208,11 @@ impl Editor {
             let tight = m
                 .rect_to_screen(super::view::rect(o.bounds()))
                 .expand(o.style.stroke_width * m.zoom / 2.0 + 3.0);
-            let handles = super::state::handles(o);
+            let handles = if o.locked {
+                Vec::new()
+            } else {
+                super::state::handles(o)
+            };
             let is_line = handles.iter().any(|(h, _)| matches!(h, Handle::Start));
             if !is_line {
                 painter.rect_stroke(
@@ -240,20 +272,33 @@ impl Editor {
     /// The inline text box for the text being typed.
     fn text_overlay(&mut self, ui: &mut Ui, m: &Mapping) {
         let Some(open) = &mut self.open else { return };
-        let Some((style, text, rect)) = open
-            .state
-            .text_edit()
-            .map(|t| (t.style.clone(), t.text.clone(), t.rect))
-        else {
+        let Some((style, text, rect, pad, callout)) = open.state.text_edit().map(|t| {
+            (
+                t.style.clone(),
+                t.text.clone(),
+                t.rect,
+                t.padding(),
+                t.tail.is_some(),
+            )
+        }) else {
             self.focused_text = None;
             return;
         };
-        let pad = if style.fill.a > 0 {
-            sc_render::TEXT_PADDING
+        let h = if callout {
+            super::state::fit_text(
+                Object::new(sc_core::ObjectKind::Callout {
+                    rect,
+                    text: text.clone(),
+                    tail: sc_core::Point::default(),
+                }),
+                &open.state.measurer(),
+            )
+            .bounds()
+            .height
+            .max(rect.height)
         } else {
-            0.0
+            open.state.measure(&style, &text, rect.width).1
         };
-        let (_, h) = open.state.measure(&style, &text, rect.width);
         let doc_rect = egui::Rect::from_min_size(
             pos2(rect.x, rect.y),
             vec2(rect.width, h.max(style.font_size)),
@@ -306,6 +351,18 @@ impl Editor {
     }
 }
 
+/// The colour of the base pixel under `p` (opaque).
+fn pixel_at(img: &image::RgbaImage, at: sc_core::Point) -> sc_core::Color {
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let (px, py) = (at.x.floor().max(0.0) as u32, at.y.floor().max(0.0) as u32);
+    let (width, height) = img.dimensions();
+    if width == 0 || height == 0 {
+        return sc_core::Color::BLACK;
+    }
+    let [red, green, blue, _] = img.get_pixel(px.min(width - 1), py.min(height - 1)).0;
+    sc_core::Color::rgb(red, green, blue)
+}
+
 /// The egui font family holding the same font file `sc-render` uses for `style`. A font is
 /// registered with egui the first time it is needed and is usable from the next frame; until
 /// then the default proportional font stands in.
@@ -348,7 +405,7 @@ fn refresh_layers(
     layers: &mut Layers,
     ctx: &egui::Context,
     st: &EditorState,
-    pixels: &sc_render::Pixmap,
+    (pixels, patches): (&sc_render::Pixmap, &sc_render::Patches),
     fonts: &FontBook,
     scale: f32,
     active: Option<sc_core::ObjectId>,
@@ -376,7 +433,7 @@ fn refresh_layers(
             .and_then(|r| PixelRect::covering(r, w, h));
         let old = layers.static_layer.take();
         layers.static_layer = area.and_then(|a| {
-            let pm = sc_render::render_region(doc, pixels, a, scale, fonts, &in_static)?;
+            let pm = sc_render::render_region(doc, pixels, a, scale, fonts, patches, &in_static)?;
             upload(ctx, "editor-static", old, &pm, a, scale)
         });
         layers.static_key = Some((objs, scale_key));
@@ -396,7 +453,7 @@ fn refresh_layers(
     let all = |x: &Object| !x.hidden && Some(x.id) != skip;
     let old = layers.active.take();
     layers.active = PixelRect::covering(sc_render::paint_bounds(o), w, h).and_then(|a| {
-        let pm = sc_render::render_region(doc, pixels, a, scale, fonts, &all)?;
+        let pm = sc_render::render_region(doc, pixels, a, scale, fonts, patches, &all)?;
         upload(ctx, "editor-active", old, &pm, a, scale)
     });
     layers.active_key = Some(key);

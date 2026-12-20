@@ -35,6 +35,18 @@ pub enum Icon {
     Grid,
     List,
     Window,
+    Callout,
+    Step,
+    Highlight,
+    Blur,
+    Spotlight,
+    Magnify,
+    Pen,
+    Picker,
+    Lock,
+    Unlock,
+    Up,
+    Down,
 }
 
 fn poly(painter: &egui::Painter, pts: Vec<Pos2>, stroke: Stroke) {
@@ -288,6 +300,7 @@ pub fn paint_icon(painter: &egui::Painter, r: Rect, icon: Icon, color: Color32) 
             );
             poly(painter, vec![p(2.0, 6.0), p(14.0, 6.0)], st);
         }
+        _ => super::icons::paint(painter, o, s, st, icon),
     }
 }
 

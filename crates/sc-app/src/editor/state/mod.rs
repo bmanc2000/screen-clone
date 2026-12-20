@@ -5,140 +5,18 @@
 use std::sync::Arc;
 
 use sc_core::{
-    Color, Command, Document, History, LineCap, Object, ObjectId, ObjectKind, Point, Rect,
-    ShapeKind, Style,
+    Color, Command, Document, History, Object, ObjectId, ObjectKind, Point, Rect, Style, StyleSlot,
 };
 
+mod create;
 mod handles;
+mod text;
+mod tools;
 
+pub use create::{simplify, source_for_zoom, zoom_of};
 pub use handles::{Handle, drag_handle, handles, hits};
-
-/// Editing tools on the left rail.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum Tool {
-    #[default]
-    Select,
-    Arrow,
-    Shape,
-    Text,
-    Crop,
-}
-
-impl Tool {
-    pub const ALL: [Tool; 5] = [
-        Tool::Select,
-        Tool::Arrow,
-        Tool::Shape,
-        Tool::Text,
-        Tool::Crop,
-    ];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Tool::Select => "Select",
-            Tool::Arrow => "Arrow",
-            Tool::Shape => "Shape",
-            Tool::Text => "Text",
-            Tool::Crop => "Crop",
-        }
-    }
-
-    /// The single-letter shortcut, as in the spec.
-    pub fn shortcut(self) -> char {
-        match self {
-            Tool::Select => 'V',
-            Tool::Arrow => 'A',
-            Tool::Shape => 'R',
-            Tool::Text => 'T',
-            Tool::Crop => 'X',
-        }
-    }
-}
-
-/// Which remembered style a tool or object kind uses.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum StyleSlot {
-    Arrow,
-    Shape,
-    Text,
-}
-
-impl StyleSlot {
-    pub fn of_tool(tool: Tool) -> Option<Self> {
-        match tool {
-            Tool::Arrow => Some(Self::Arrow),
-            Tool::Shape => Some(Self::Shape),
-            Tool::Text => Some(Self::Text),
-            Tool::Select | Tool::Crop => None,
-        }
-    }
-
-    pub fn of_kind(kind: &ObjectKind) -> Option<Self> {
-        match kind {
-            ObjectKind::Arrow { .. } | ObjectKind::Line { .. } => Some(Self::Arrow),
-            ObjectKind::Shape { .. } => Some(Self::Shape),
-            ObjectKind::Text { .. } | ObjectKind::Callout { .. } => Some(Self::Text),
-            _ => None,
-        }
-    }
-}
-
-/// The last style used per tool, so new objects look like the previous one.
-#[derive(Debug, Clone, PartialEq)]
-pub struct ToolStyles {
-    pub arrow: Style,
-    pub shape: Style,
-    pub text: Style,
-}
-
-impl Default for ToolStyles {
-    fn default() -> Self {
-        Self {
-            arrow: Style::default(),
-            shape: Style {
-                outline: None,
-                end_cap: LineCap::None,
-                ..Style::default()
-            },
-            text: Style {
-                outline: None,
-                end_cap: LineCap::None,
-                font_size: 24.0,
-                bold: true,
-                ..Style::default()
-            },
-        }
-    }
-}
-
-impl ToolStyles {
-    pub fn get(&self, slot: StyleSlot) -> &Style {
-        match slot {
-            StyleSlot::Arrow => &self.arrow,
-            StyleSlot::Shape => &self.shape,
-            StyleSlot::Text => &self.text,
-        }
-    }
-
-    pub fn get_mut(&mut self, slot: StyleSlot) -> &mut Style {
-        match slot {
-            StyleSlot::Arrow => &mut self.arrow,
-            StyleSlot::Shape => &mut self.shape,
-            StyleSlot::Text => &mut self.text,
-        }
-    }
-}
-
-/// A text box being typed into. Nothing is in the document until it is committed.
-#[derive(Debug, Clone, PartialEq)]
-pub struct TextEdit {
-    /// The object being edited, or the id a new one will get.
-    pub id: ObjectId,
-    pub is_new: bool,
-    pub rect: Rect,
-    pub text: String,
-    pub style: Style,
-}
+pub use text::{DEFAULT_CALLOUT_WIDTH, DEFAULT_TEXT_WIDTH, TextEdit, default_tail, fit_text};
+pub use tools::{BLUR_RANGE, SWATCHES, Tool, ToolOptions, ToolStyles, ZOOM_RANGE};
 
 /// What the current pointer drag is doing.
 #[derive(Debug, Clone, PartialEq)]
@@ -159,12 +37,21 @@ enum Gesture {
     Crop {
         start: Point,
     },
+    /// A callout's bubble being dragged out; the text box opens on release.
+    Callout {
+        start: Point,
+        rect: Option<Rect>,
+    },
+    /// A freehand stroke being drawn; it becomes an object on release. `px` is the size of
+    /// one screen pixel in document pixels.
+    Pen {
+        points: Vec<Point>,
+        px: f32,
+    },
     /// Pressed on empty canvas with the select tool: nothing to do until release.
     Idle,
 }
 
-/// Default width of a text box created with a click, in document pixels.
-pub const DEFAULT_TEXT_WIDTH: f32 = 320.0;
 /// Pointer travel, in screen pixels, before a press with a drawing tool becomes a drag.
 const DRAG_THRESHOLD_PX: f32 = 3.0;
 /// How far from an object, in screen pixels, a click still hits it.
@@ -178,15 +65,6 @@ pub type Measure = Arc<dyn Fn(&Style, &str, f32) -> (f32, f32) + Send + Sync>;
 /// Smallest crop, in document pixels per side.
 pub const MIN_CROP: f32 = 4.0;
 
-/// `o` with a text box's height refitted to its text at its current width and style.
-fn fit_text(mut o: Object, measure: &Measure) -> Object {
-    if let ObjectKind::Text { rect, text } = &mut o.kind {
-        let (_, h) = measure(&o.style, text, rect.width);
-        rect.height = h.max(o.style.font_size);
-    }
-    o
-}
-
 /// The editor's document and everything the tools need.
 pub struct EditorState {
     doc: Document,
@@ -194,7 +72,11 @@ pub struct EditorState {
     tool: Tool,
     selected: Option<ObjectId>,
     pub styles: ToolStyles,
-    pub shape_kind: ShapeKind,
+    pub tool_opts: ToolOptions,
+    /// The tool to return to after the colour picker takes a colour.
+    picker_return: Tool,
+    /// Where the colour picker was clicked, for the editor to read the pixel.
+    pick: Option<Point>,
     gesture: Option<Gesture>,
     text_edit: Option<TextEdit>,
     crop_draft: Option<Rect>,
@@ -225,7 +107,9 @@ impl EditorState {
             tool: Tool::default(),
             selected: None,
             styles: ToolStyles::default(),
-            shape_kind: ShapeKind::Rectangle,
+            tool_opts: ToolOptions::default(),
+            picker_return: Tool::Select,
+            pick: None,
             gesture: None,
             text_edit: None,
             crop_draft: None,
@@ -267,6 +151,11 @@ impl EditorState {
         self.saved = doc;
     }
 
+    /// The text measurer, for fitting boxes outside the state.
+    pub fn measurer(&self) -> Measure {
+        Arc::clone(&self.measure)
+    }
+
     /// The size text needs; see [`Measure`].
     pub fn measure(&self, style: &Style, text: &str, width: f32) -> (f32, f32) {
         (self.measure)(style, text, width)
@@ -280,14 +169,6 @@ impl EditorState {
             Some(Gesture::Handle { origin, .. }) => Some(origin.id),
             _ => None,
         }
-    }
-
-    pub fn text_edit(&self) -> Option<&TextEdit> {
-        self.text_edit.as_ref()
-    }
-
-    pub fn text_edit_mut(&mut self) -> Option<&mut TextEdit> {
-        self.text_edit.as_mut()
     }
 
     pub fn crop_draft(&self) -> Option<Rect> {
@@ -334,6 +215,9 @@ impl EditorState {
     pub fn set_tool(&mut self, tool: Tool) {
         self.commit_text();
         self.end_gesture();
+        if tool == Tool::Picker && self.tool != Tool::Picker {
+            self.picker_return = self.tool;
+        }
         if tool != Tool::Crop {
             self.crop_draft = None;
         } else if self.tool != Tool::Crop {
@@ -360,12 +244,49 @@ impl EditorState {
         }
     }
 
+    /// Deletes the selection. Deleting a step badge renumbers the later badges of its
+    /// sequence down by one, in the same undo step.
     pub fn delete_selected(&mut self) {
-        if let Some(o) = self.selected().filter(|o| !o.locked) {
-            let id = o.id;
-            self.exec(Command::Remove { id }, false);
-            self.selected = None;
+        let Some(o) = self.selected().filter(|o| !o.locked) else {
+            return;
+        };
+        let id = o.id;
+        let mut cmds = vec![Command::Remove { id }];
+        if let ObjectKind::Step {
+            value, sequence, ..
+        } = o.kind
+        {
+            let later: Vec<Object> = self
+                .doc
+                .objects
+                .iter()
+                .filter_map(|x| match x.kind {
+                    ObjectKind::Step {
+                        center,
+                        value: v,
+                        sequence: s,
+                    } if s == sequence && v > value => Some(Object {
+                        kind: ObjectKind::Step {
+                            center,
+                            value: v - 1,
+                            sequence: s,
+                        },
+                        ..x.clone()
+                    }),
+                    _ => None,
+                })
+                .collect();
+            if !later.is_empty() {
+                cmds.push(Command::Replace { objects: later });
+            }
         }
+        let cmd = if cmds.len() == 1 {
+            cmds.remove(0)
+        } else {
+            Command::Batch(cmds)
+        };
+        self.exec(cmd, false);
+        self.selected = None;
     }
 
     /// Moves the selection by whole pixels (arrow keys). Repeats while a key is held merge
@@ -417,7 +338,18 @@ impl EditorState {
         if let Some(t) = &self.text_edit {
             return Some(t.style.clone());
         }
-        StyleSlot::of_tool(self.tool).map(|s| self.styles.get(s).clone())
+        self.tool.slot().map(|s| self.styles.get(s).clone())
+    }
+
+    /// The style slot the properties panel is showing.
+    pub fn current_slot(&self) -> Option<StyleSlot> {
+        if let Some(o) = self.selected() {
+            return StyleSlot::of_kind(&o.kind);
+        }
+        if let Some(t) = &self.text_edit {
+            return Some(t.slot());
+        }
+        self.tool.slot()
     }
 
     /// Sets the style from the properties panel: restyles the selection (remembering it for the
@@ -426,10 +358,13 @@ impl EditorState {
     pub fn set_style(&mut self, style: Style, merge: bool) {
         if let Some(t) = &mut self.text_edit {
             t.style = style.clone();
-            *self.styles.get_mut(StyleSlot::Text) = style;
+            *self.styles.get_mut(t.slot()) = style;
             return;
         }
         if let Some(o) = self.selected() {
+            if o.locked {
+                return;
+            }
             let slot = StyleSlot::of_kind(&o.kind);
             if o.style != style {
                 // One replace, so a text box's height follows its new font size in the same
@@ -446,9 +381,98 @@ impl EditorState {
             if let Some(slot) = slot {
                 *self.styles.get_mut(slot) = style;
             }
-        } else if let Some(slot) = StyleSlot::of_tool(self.tool) {
+        } else if let Some(slot) = self.tool.slot() {
             *self.styles.get_mut(slot) = style;
         }
+    }
+
+    /// Sets the tool options from the properties panel and applies the ones that fit to the
+    /// selected object (blur strength and mode, spotlight darkness, magnifier zoom and shape,
+    /// step sequence, shape kind). `merge` folds slider drags into one undo step.
+    pub fn set_options(&mut self, opts: ToolOptions, merge: bool) {
+        self.tool_opts = opts;
+        let Some(o) = self.selected().filter(|o| !o.locked) else {
+            return;
+        };
+        let mut new = o.clone();
+        match &mut new.kind {
+            ObjectKind::Shape { shape, .. } => *shape = opts.shape,
+            ObjectKind::Blur {
+                radius, pixelate, ..
+            } => {
+                *radius = opts.blur;
+                *pixelate = opts.pixelate;
+            }
+            ObjectKind::Spotlight { dim, .. } => *dim = opts.dim,
+            ObjectKind::Magnify {
+                source,
+                rect,
+                circle,
+            } => {
+                *source = source_for_zoom(*source, *rect, opts.zoom);
+                *circle = opts.circle;
+            }
+            ObjectKind::Step {
+                value, sequence, ..
+            } if *sequence != opts.sequence => {
+                *sequence = opts.sequence;
+                *value = self.doc.next_step_value(opts.sequence);
+            }
+            _ => {}
+        }
+        if new != *o {
+            self.exec(Command::Replace { objects: vec![new] }, merge);
+        }
+    }
+
+    /// The tool options as they apply to the selection: its own values where it has them.
+    pub fn current_options(&self) -> ToolOptions {
+        let mut opts = self.tool_opts;
+        if let Some(o) = self.selected() {
+            match &o.kind {
+                ObjectKind::Shape { shape, .. } => opts.shape = *shape,
+                ObjectKind::Blur {
+                    radius, pixelate, ..
+                } => {
+                    opts.blur = *radius;
+                    opts.pixelate = *pixelate;
+                }
+                ObjectKind::Spotlight { dim, .. } => opts.dim = *dim,
+                ObjectKind::Magnify {
+                    source,
+                    rect,
+                    circle,
+                } => {
+                    opts.zoom = zoom_of(*source, *rect);
+                    opts.circle = *circle;
+                }
+                ObjectKind::Step { sequence, .. } => opts.sequence = *sequence,
+                _ => {}
+            }
+        }
+        opts
+    }
+
+    /// The point the colour picker was clicked at, once; the editor reads the pixel there
+    /// and calls [`apply_pick`](Self::apply_pick).
+    pub fn take_pick(&mut self) -> Option<Point> {
+        self.pick.take()
+    }
+
+    /// Puts a picked colour into the current style (the selection's, else the tool's the
+    /// picker was opened from) and goes back to that tool.
+    pub fn apply_pick(&mut self, color: Color) {
+        let back = self.picker_return;
+        if let Some(o) = self.selected().filter(|o| !o.locked) {
+            let style = Style {
+                stroke: color,
+                ..o.style.clone()
+            };
+            self.set_style(style, false);
+        } else if let Some(slot) = back.slot() {
+            self.styles.get_mut(slot).stroke = color;
+        }
+        self.set_tool(back);
     }
 
     /// Replaces the selected object with `o` (same id), e.g. to bend an arrow or change a shape.
@@ -470,6 +494,53 @@ impl EditorState {
         }
     }
 
+    /// Locks or unlocks an object (layers panel padlock). A locked object cannot be picked on
+    /// the canvas, moved, resized, restyled or deleted until it is unlocked.
+    pub fn toggle_locked(&mut self, id: ObjectId) {
+        if let Some(o) = self.doc.object(id) {
+            let o = Object {
+                locked: !o.locked,
+                ..o.clone()
+            };
+            self.exec(Command::Replace { objects: vec![o] }, false);
+        }
+    }
+
+    /// Moves an object one step towards the front (`up`) or back of the stack.
+    pub fn restack(&mut self, id: ObjectId, up: bool) {
+        let Some(i) = self.doc.objects.iter().position(|o| o.id == id) else {
+            return;
+        };
+        let to = if up {
+            i + 1
+        } else if i > 0 {
+            i - 1
+        } else {
+            return;
+        };
+        if to < self.doc.objects.len() {
+            self.exec(Command::Reorder { id, index: to }, false);
+        }
+    }
+
+    /// The pen stroke being drawn, for the canvas to show until it is finished.
+    pub fn pen_preview(&self) -> Option<(&[Point], &Style)> {
+        match &self.gesture {
+            Some(Gesture::Pen { points, .. }) => {
+                Some((points.as_slice(), self.styles.get(StyleSlot::Pen)))
+            }
+            _ => None,
+        }
+    }
+
+    /// The callout bubble being dragged out, before its text box opens.
+    pub fn callout_draft(&self) -> Option<Rect> {
+        match &self.gesture {
+            Some(Gesture::Callout { rect, .. }) => *rect,
+            _ => None,
+        }
+    }
+
     /// Ends the history gesture (pointer released, slider let go).
     pub fn seal(&mut self) {
         self.history.seal();
@@ -480,13 +551,23 @@ impl EditorState {
         self.history.seal();
     }
 
+    /// The topmost visible, unlocked object at `p`.
     fn hit(&self, p: Point, tol: f32) -> Option<ObjectId> {
         self.doc
             .objects
             .iter()
             .rev()
-            .find(|o| !o.hidden && hits(o, p, tol))
+            .find(|o| !o.hidden && !o.locked && hits(o, p, tol))
             .map(|o| o.id)
+    }
+
+    /// The text box or callout under `p`, if it can be edited.
+    fn text_at(&self, p: Point, tol: f32) -> Option<ObjectId> {
+        self.hit(p, tol).filter(|id| {
+            self.doc.object(*id).is_some_and(|o| {
+                matches!(o.kind, ObjectKind::Text { .. } | ObjectKind::Callout { .. })
+            })
+        })
     }
 
     /// The handle of the selected object under `p`, if any.
@@ -510,9 +591,10 @@ impl EditorState {
             return;
         }
         let tol = HIT_PX * px;
-        if self.tool != Tool::Crop
-            && self.tool != Tool::Text
-            && let Some(handle) = self.handle_at(p, HANDLE_GRAB_PX * px)
+        if !matches!(
+            self.tool,
+            Tool::Crop | Tool::Text | Tool::Picker | Tool::Pen
+        ) && let Some(handle) = self.handle_at(p, HANDLE_GRAB_PX * px)
         {
             let origin = self
                 .selected()
@@ -531,28 +613,38 @@ impl EditorState {
                     Gesture::Idle
                 }
             }
-            Tool::Arrow | Tool::Shape => Gesture::Draw { start: p, id: None },
+            Tool::Callout => match self.text_at(p, tol) {
+                Some(id) => {
+                    self.begin_text_edit(id);
+                    Gesture::Idle
+                }
+                None => Gesture::Callout {
+                    start: p,
+                    rect: None,
+                },
+            },
+            Tool::Arrow
+            | Tool::Shape
+            | Tool::Highlight
+            | Tool::Blur
+            | Tool::Spotlight
+            | Tool::Magnify => Gesture::Draw { start: p, id: None },
             Tool::Text => {
                 // Clicking an existing text edits it; elsewhere starts a new box.
-                let existing = self
-                    .hit(p, tol)
-                    .and_then(|id| self.doc.object(id))
-                    .filter(|o| matches!(o.kind, ObjectKind::Text { .. }) && !o.locked);
-                if let Some(o) = existing {
-                    let id = o.id;
+                if let Some(id) = self.text_at(p, tol) {
                     self.begin_text_edit(id);
                 } else {
-                    let style = self.styles.text.clone();
-                    let (_, h) = (self.measure)(&style, "", DEFAULT_TEXT_WIDTH);
-                    self.selected = None;
-                    self.text_edit = Some(TextEdit {
-                        id: ObjectId::new(),
-                        is_new: true,
-                        rect: Rect::new(p.x, p.y, DEFAULT_TEXT_WIDTH, h),
-                        text: String::new(),
-                        style,
-                    });
+                    self.begin_new_text(Rect::new(p.x, p.y, DEFAULT_TEXT_WIDTH, 0.0), None);
                 }
+                Gesture::Idle
+            }
+            Tool::Step => self.place_step(p),
+            Tool::Pen => Gesture::Pen {
+                points: vec![p],
+                px,
+            },
+            Tool::Picker => {
+                self.pick = Some(p);
                 Gesture::Idle
             }
             // The draft only changes once the pointer moves, so a stray click keeps it.
@@ -615,6 +707,23 @@ impl EditorState {
                 let o = fit_text(drag_handle(&origin, handle, p), &self.measure);
                 self.exec(Command::Replace { objects: vec![o] }, true);
             }
+            Gesture::Callout { start, .. } => {
+                if (p.x - start.x).hypot(p.y - start.y) >= DRAG_THRESHOLD_PX * px {
+                    self.gesture = Some(Gesture::Callout {
+                        start,
+                        rect: Some(Rect::from_points(start, p)),
+                    });
+                }
+            }
+            Gesture::Pen { mut points, px } => {
+                let last = points.last().copied().unwrap_or(p);
+                if points.len() < create::MAX_PEN_DRAW_POINTS
+                    && (p.x - last.x).hypot(p.y - last.y) >= px
+                {
+                    points.push(p);
+                    self.gesture = Some(Gesture::Pen { points, px });
+                }
+            }
             Gesture::Crop { start } => {
                 if (p.x - start.x).hypot(p.y - start.y) < DRAG_THRESHOLD_PX * px {
                     return;
@@ -635,125 +744,69 @@ impl EditorState {
 
     /// Primary button released.
     pub fn pointer_up(&mut self) {
+        match self.gesture.take() {
+            Some(Gesture::Callout { start, rect }) => {
+                let rect = rect
+                    .filter(|r| r.width >= 24.0)
+                    .unwrap_or_else(|| Rect::new(start.x, start.y, DEFAULT_CALLOUT_WIDTH, 0.0));
+                self.begin_new_text(rect, Some(default_tail(rect)));
+            }
+            Some(Gesture::Pen { points, px }) => {
+                let points = simplify(&points, px * 0.5);
+                let mut o = Object::new(ObjectKind::Pen { points });
+                o.style = self.styles.get(StyleSlot::Pen).clone();
+                let id = o.id;
+                if self.exec(
+                    Command::Insert {
+                        index: usize::MAX,
+                        object: o,
+                    },
+                    false,
+                ) {
+                    self.selected = Some(id);
+                }
+            }
+            _ => {}
+        }
         self.end_gesture();
     }
 
-    /// Double-click: edit a text object under the pointer.
+    /// Double-click: edit a text box or callout under the pointer.
     pub fn double_click(&mut self, p: Point, px: f32) {
-        if let Some(id) = self.hit(p, HIT_PX * px)
-            && self
-                .doc
-                .object(id)
-                .is_some_and(|o| matches!(o.kind, ObjectKind::Text { .. }) && !o.locked)
-        {
+        if let Some(id) = self.text_at(p, HIT_PX * px) {
             self.end_gesture();
             self.begin_text_edit(id);
         }
     }
 
-    fn begin_text_edit(&mut self, id: ObjectId) {
-        let Some(o) = self.doc.object(id) else { return };
-        let ObjectKind::Text { rect, text } = &o.kind else {
-            return;
-        };
-        self.selected = None;
-        self.text_edit = Some(TextEdit {
-            id,
-            is_new: false,
-            rect: *rect,
-            text: text.clone(),
-            style: o.style.clone(),
+    /// Adds a step badge at `p` with the next value of the current sequence; dragging right
+    /// after moves it.
+    fn place_step(&mut self, p: Point) -> Gesture {
+        let sequence = self.tool_opts.sequence;
+        let mut o = Object::new(ObjectKind::Step {
+            center: p,
+            value: self
+                .doc
+                .next_step_value(sequence)
+                .min(sc_core::object::MAX_STEP),
+            sequence,
         });
-    }
-
-    /// Finishes the text edit: adds, updates or (when emptied) removes the text object.
-    /// `measure(style, text, width)` gives the size the text needs, to fit the box height.
-    pub fn commit_text(&mut self) {
-        let Some(t) = self.text_edit.take() else {
-            return;
-        };
-        let empty = t.text.trim().is_empty();
-        let object = fit_text(
-            Object {
-                id: t.id,
-                style: t.style,
-                ..Object::new(ObjectKind::Text {
-                    rect: t.rect,
-                    text: t.text,
-                })
+        o.style = self.styles.get(StyleSlot::Step).clone();
+        let id = o.id;
+        if self.exec(
+            Command::Insert {
+                index: usize::MAX,
+                object: o,
             },
-            &self.measure,
-        );
-        if t.is_new {
-            if !empty
-                && self.exec(
-                    Command::Insert {
-                        index: usize::MAX,
-                        object,
-                    },
-                    false,
-                )
-            {
-                self.selected = Some(t.id);
-            }
-        } else if empty {
-            self.exec(Command::Remove { id: t.id }, false);
-        } else if let Some(old) = self.doc.object(t.id) {
-            let object = Object {
-                hidden: old.hidden,
-                locked: old.locked,
-                rotation: old.rotation,
-                ..object
-            };
-            if *old != object {
-                self.exec(
-                    Command::Replace {
-                        objects: vec![object],
-                    },
-                    false,
-                );
-            }
-            self.selected = Some(t.id);
-        }
-    }
-
-    /// The object a drag from `a` to `b` draws with the current tool.
-    fn new_object(&self, a: Point, b: Point) -> Object {
-        let (kind, style) = match self.tool {
-            Tool::Shape => (
-                ObjectKind::Shape {
-                    rect: Rect::from_points(a, b),
-                    shape: self.shape_kind,
-                },
-                self.styles.shape.clone(),
-            ),
-            _ => (
-                ObjectKind::Arrow {
-                    start: a,
-                    end: b,
-                    control: None,
-                },
-                self.styles.arrow.clone(),
-            ),
-        };
-        Object {
-            style,
-            ..Object::new(kind)
+            true,
+        ) {
+            self.selected = Some(id);
+            Gesture::Move { id, last: p }
+        } else {
+            Gesture::Idle
         }
     }
 }
-
-/// The colour swatches in the properties panel, as in the mock.
-pub const SWATCHES: [Color; 8] = [
-    Color::ANNOTATION_RED,
-    Color::rgb(0xF5, 0x9E, 0x0B),
-    Color::HIGHLIGHT_YELLOW,
-    Color::rgb(0x22, 0xA0, 0x6B),
-    Color::rgb(0x3B, 0x82, 0xF6),
-    Color::rgb(0x8B, 0x6C, 0xFF),
-    Color::WHITE,
-    Color::rgb(0x11, 0x11, 0x11),
-];
 
 /// Quick style presets: (stroke colour, stroke width).
 pub const PRESETS: [(Color, f32); 4] = [

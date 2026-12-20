@@ -1,10 +1,14 @@
 //! Rasterises a Screen Clone [`Document`] onto its capture with tiny-skia, and encodes the
 //! result as PNG, JPEG, WebP or BMP.
 //!
-//! Arrows, lines, shapes, text, highlights and pen strokes are drawn; other object kinds show a
-//! dashed placeholder box until milestone M4 implements them.
+//! Every object kind is drawn except bitmaps (the captured cursor), which show a dashed
+//! placeholder box. Blur, magnify and spotlight are re-rendered from the base pixels; see
+//! [`redact`] for the redaction guarantee. [`flatten`] then applies the document's output
+//! scale and effects.
 
 mod draw;
+pub mod effects;
+pub mod redact;
 mod text;
 
 use std::io::Cursor;
@@ -13,7 +17,8 @@ use image::{ImageEncoder as _, RgbaImage};
 use sc_core::{Document, Rect, Style};
 use tiny_skia::{IntSize, Transform};
 
-pub use draw::{TEXT_PADDING, head_length};
+pub use draw::{CALLOUT_PADDING, TEXT_PADDING, callout_path, head_length};
+pub use redact::Patches;
 pub use text::{BUNDLED_FAMILY, FontBook};
 pub use tiny_skia::Pixmap;
 
@@ -32,7 +37,7 @@ pub enum RenderError {
 }
 
 /// An integer pixel rectangle inside the canvas.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct PixelRect {
     pub x: u32,
     pub y: u32,
@@ -75,13 +80,15 @@ pub fn premultiplied(img: &RgbaImage) -> Option<Pixmap> {
 /// Renders the document area `area` at `scale` output pixels per document pixel: the base
 /// image, then, in z-order, every visible object that `include` accepts and that reaches into
 /// the area. The editor lays these opaque tiles over its base texture, so blend modes such as
-/// a highlight's multiply composite against the real pixels.
+/// a highlight's multiply composite against the real pixels. `patches` caches redactions
+/// computed from `base` (one cache per base image).
 pub fn render_region(
     doc: &Document,
     base: &Pixmap,
     area: PixelRect,
     scale: f32,
     fonts: &FontBook,
+    patches: &Patches,
     include: &dyn Fn(&sc_core::Object) -> bool,
 ) -> Option<Pixmap> {
     let scale = if scale.is_finite() && scale > 0.0 {
@@ -124,25 +131,23 @@ pub fn render_region(
         area.width as f32,
         area.height as f32,
     );
+    let src = redact::Sources::new(&doc.objects, Some(base), patches, include);
     let mut scratch = None;
     for o in &doc.objects {
         if include(o) && paint_bounds(o).intersect(&region).is_some() {
-            draw::object(&mut pm, &mut scratch, o, ts, fonts);
+            draw::object(&mut pm, &mut scratch, o, ts, fonts, &src);
         }
     }
     Some(pm)
 }
 
-fn draw_objects(pm: &mut Pixmap, doc: &Document, ts: Transform, fonts: &FontBook) {
-    let mut scratch: Option<Pixmap> = None;
-    for o in &doc.objects {
-        draw::object(pm, &mut scratch, o, ts, fonts);
-    }
-}
-
 /// Bounds that cover everything an object paints: its geometry plus stroke, outline, heads
-/// and shadow. The editor uses it to size the annotation layer.
+/// and shadow. The editor uses it to size the annotation layer. A spotlight paints the whole
+/// image (it dims the outside), so its bounds are unlimited.
 pub fn paint_bounds(o: &sc_core::Object) -> Rect {
+    if matches!(o.kind, sc_core::ObjectKind::Spotlight { .. }) {
+        return Rect::new(-1.0e9, -1.0e9, 2.0e9, 2.0e9);
+    }
     let b = o.bounds();
     let s = &o.style;
     let m = s.stroke_width.max(0.0) / 2.0 + head_length(s.stroke_width) + 8.0;
@@ -155,10 +160,12 @@ pub fn measure_text(fonts: &FontBook, style: &Style, text: &str, max_width: f32)
 }
 
 /// Flattens `doc` onto `base`: the visible (cropped) area with every visible annotation drawn,
-/// as straight (not premultiplied) RGBA.
+/// scaled to the document's output scale, with its effects applied, as straight (not
+/// premultiplied) RGBA. Its size is [`Document::output_size`].
 ///
 /// # Errors
-/// When `base` does not match the canvas size or the visible area is empty.
+/// When `base` does not match the canvas size, the visible area is empty, or the output is
+/// too large to allocate.
 pub fn flatten(
     doc: &Document,
     base: &RgbaImage,
@@ -190,7 +197,22 @@ pub fn flatten(
     );
     #[allow(clippy::cast_precision_loss)]
     let ts = Transform::from_translate(-(area.x as f32), -(area.y as f32));
-    draw_objects(&mut pm, doc, ts, fonts);
+    let patches = Patches::default();
+    let src = redact::Sources::new(&doc.objects, Some(&full), &patches, &|_| true);
+    let mut scratch: Option<Pixmap> = None;
+    for o in &doc.objects {
+        draw::object(&mut pm, &mut scratch, o, ts, fonts, &src);
+    }
+    let size = doc.scaled_size();
+    let bad = || RenderError::BadSize(size.width, size.height);
+    if (size.width, size.height) != (pm.width(), pm.height()) {
+        pm = effects::scale(&pm, size.width, size.height).ok_or_else(bad)?;
+    }
+    if !doc.effects.is_none() {
+        pm = effects::apply(&pm, &doc.effects, 1.0)
+            .ok_or_else(bad)?
+            .pixmap;
+    }
     Ok(to_straight(&pm))
 }
 
@@ -357,10 +379,12 @@ mod tests {
         let area = PixelRect::covering(doc.visible_rect(), 20, 20).unwrap();
         let fonts = FontBook::bundled();
         let pm = premultiplied(&img).unwrap();
-        let excluded = render_region(&doc, &pm, area, 1.0, &fonts, &|x| x.id != o.id).unwrap();
+        let p = Patches::default();
+        let excluded = render_region(&doc, &pm, area, 1.0, &fonts, &p, &|x| x.id != o.id).unwrap();
         assert_eq!(to_straight(&excluded), img, "only the base");
         // A highlight multiplies onto the real pixels: never brighter than the base.
-        let drawn = to_straight(&render_region(&doc, &pm, area, 1.0, &fonts, &|_| true).unwrap());
+        let drawn =
+            to_straight(&render_region(&doc, &pm, area, 1.0, &fonts, &p, &|_| true).unwrap());
         let (b, d) = (img.get_pixel(15, 3).0, drawn.get_pixel(15, 3).0);
         assert!(d[0] <= b[0] && d[2] < b[2] && d[3] == 255, "{b:?} -> {d:?}");
         assert_eq!(
@@ -369,10 +393,10 @@ mod tests {
             "matches the export"
         );
         doc.objects[0].hidden = true;
-        let hidden = render_region(&doc, &pm, area, 1.0, &fonts, &|_| true).unwrap();
+        let hidden = render_region(&doc, &pm, area, 1.0, &fonts, &p, &|_| true).unwrap();
         assert_eq!(to_straight(&hidden), img);
         // Half scale gives half the pixels.
-        let half = render_region(&doc, &pm, area, 0.5, &fonts, &|_| true).unwrap();
+        let half = render_region(&doc, &pm, area, 0.5, &fonts, &p, &|_| true).unwrap();
         assert_eq!((half.width(), half.height()), (10, 10));
     }
 

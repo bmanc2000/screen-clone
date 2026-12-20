@@ -8,6 +8,7 @@
 use std::collections::BTreeSet;
 
 use crate::Document;
+use crate::effects::Effects;
 use crate::geometry::Rect;
 use crate::object::{Object, ObjectId};
 use crate::style::Style;
@@ -36,6 +37,11 @@ pub enum Command {
     Reorder { id: ObjectId, index: usize },
     /// Sets or clears the document's crop.
     Crop { rect: Option<Rect> },
+    /// Sets the document's effects and output scale ("Image size").
+    Frame {
+        effects: Effects,
+        scale: Option<f32>,
+    },
     /// Several commands applied in order, undone in reverse, as one step.
     Batch(Vec<Command>),
 }
@@ -51,6 +57,8 @@ pub enum CommandError {
     BadGeometry(ObjectId),
     #[error("the crop rectangle has a non-finite or negative value")]
     BadCrop,
+    #[error("an effect or the image size is out of range")]
+    BadEffects,
 }
 
 fn index_of(doc: &Document, id: ObjectId) -> Result<usize, CommandError> {
@@ -160,6 +168,19 @@ impl Command {
                 let old = std::mem::replace(&mut doc.crop, *rect);
                 Ok(Command::Crop { rect: old })
             }
+            Command::Frame { effects, scale } => {
+                let old = (doc.effects, doc.scale);
+                doc.effects = *effects;
+                doc.scale = *scale;
+                if !doc.frame_is_valid() {
+                    (doc.effects, doc.scale) = old;
+                    return Err(CommandError::BadEffects);
+                }
+                Ok(Command::Frame {
+                    effects: old.0,
+                    scale: old.1,
+                })
+            }
             Command::Batch(commands) => {
                 let mut undo = Vec::with_capacity(commands.len());
                 for c in commands {
@@ -260,6 +281,17 @@ impl History {
     /// # Panics
     /// Only if a merged insert's object vanished, which the merge check rules out.
     pub fn apply_merging(&mut self, doc: &mut Document, cmd: Command) -> Result<(), CommandError> {
+        // Effect slider drags fold into one step too; redo lands on the latest values.
+        if matches!(cmd, Command::Frame { .. })
+            && let Some(e) = self.done.last_mut()
+            && e.open
+            && matches!(e.redo, Command::Frame { .. })
+        {
+            cmd.apply(doc)?;
+            self.undone.clear();
+            e.redo = cmd;
+            return Ok(());
+        }
         let key = cmd.merge_key();
         let mergeable = key.as_ref().is_some_and(|k| {
             self.done
@@ -461,6 +493,47 @@ mod tests {
             &d,
         );
         assert_eq!(after.object(id).unwrap().style, style);
+    }
+
+    #[test]
+    fn frame_sets_effects_and_scale_and_merges() {
+        let mut doc = doc_with(1);
+        let original = doc.clone();
+        let mut h = History::default();
+        let fx = |w| Effects {
+            border: Some(crate::Border {
+                width: w,
+                color: crate::Color::BLACK,
+            }),
+            ..Effects::default()
+        };
+        for w in 1..5 {
+            h.apply_merging(
+                &mut doc,
+                Command::Frame {
+                    effects: fx(w),
+                    scale: Some(0.5),
+                },
+            )
+            .unwrap();
+        }
+        h.seal();
+        assert_eq!(doc.effects, fx(4));
+        assert_eq!(h.undo_len(), 1);
+        h.undo(&mut doc);
+        assert_eq!(doc, original);
+        h.redo(&mut doc);
+        assert_eq!((doc.effects, doc.scale), (fx(4), Some(0.5)));
+        let before = doc.clone();
+        assert_eq!(
+            Command::Frame {
+                effects: fx(10_000),
+                scale: None
+            }
+            .apply(&mut doc),
+            Err(CommandError::BadEffects)
+        );
+        assert_eq!(doc, before);
     }
 
     #[test]

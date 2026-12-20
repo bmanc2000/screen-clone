@@ -642,6 +642,40 @@ fn flattened_png_must_fit_the_canvas() {
 }
 
 #[test]
+fn effects_round_trip_and_their_larger_render_is_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = contents();
+    c.document.effects.border = Some(sc_core::Border {
+        width: 5,
+        color: sc_core::Color::BLACK,
+    });
+    c.document.scale = Some(2.0);
+    c.document.objects.push(Object::new(ObjectKind::Blur {
+        rect: Rect::new(0.0, 0.0, 10.0, 10.0),
+        radius: 8.0,
+        pixelate: true,
+    }));
+    // A render of the output size (80 × 60 scaled, plus 5 px of border on each side).
+    let flat = base(90, 70);
+    let path = save_new(dir.path(), "fx", &c, &flat).unwrap();
+    let back = read(&path).unwrap();
+    assert_eq!(back.document.effects, c.document.effects);
+    assert_eq!(back.document.scale, Some(2.0));
+    assert_eq!(back.document.objects, c.document.objects);
+    assert_eq!(
+        read_flattened(&path).unwrap().unwrap().dimensions(),
+        (90, 70)
+    );
+    // Anything larger than the output size is still refused.
+    let huge = with_header_size(&encode_png(&base(40, 30)).unwrap(), 91, 70);
+    let bytes = rewrite(&std::fs::read(&path).unwrap(), |n, d| {
+        Some(if n == FLATTENED { huge.clone() } else { d })
+    });
+    std::fs::write(&path, bytes).unwrap();
+    assert!(read_flattened(&path).unwrap().is_none());
+}
+
+#[test]
 fn decoding_never_allocates_more_than_2_gib() {
     // A header that matches a (crafted) canvas just over the 2 GiB cap is refused by the limit
     // before the pixel buffer is allocated, not by the truncated data after.

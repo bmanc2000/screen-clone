@@ -180,7 +180,7 @@ fn style_edits_restyle_the_selection_and_stick_for_the_tool() {
     }
     e.seal();
     assert_eq!(e.doc().objects[0].style.stroke_width, 7.0);
-    assert_eq!(e.styles.arrow.stroke_width, 7.0);
+    assert_eq!(e.styles.get(StyleSlot::Arrow).stroke_width, 7.0);
     e.undo();
     assert_eq!(
         e.doc().objects[0].style.stroke_width,
@@ -191,7 +191,7 @@ fn style_edits_restyle_the_selection_and_stick_for_the_tool() {
     e.select(None);
     s.stroke = Color::BLACK;
     e.set_style(s, false);
-    assert_eq!(e.styles.arrow.stroke, Color::BLACK);
+    assert_eq!(e.styles.get(StyleSlot::Arrow).stroke, Color::BLACK);
     assert_ne!(e.doc().objects[0].style.stroke, Color::BLACK);
 }
 
@@ -339,4 +339,225 @@ fn a_save_under_a_new_id_gives_the_document_that_id() {
     assert!(!e.is_edited(), "taking on the id is not an edit");
     e.undo();
     assert_eq!(e.doc().id, written.id, "undo keeps the id");
+}
+
+#[test]
+fn callouts_open_a_text_box_from_a_click_or_a_drag() {
+    let mut e = editor();
+    e.set_tool(Tool::Callout);
+    // A drag sets the bubble; nothing is added until text is committed.
+    drag(&mut e, Point::new(100.0, 100.0), Point::new(300.0, 140.0));
+    assert_eq!(e.doc().objects, [] as [sc_core::Object; 0]);
+    let te = e.text_edit().unwrap();
+    assert!(te.tail.is_some() && (te.rect.width - 200.0).abs() < 0.01);
+    e.text_edit_mut().unwrap().text = "Look here".into();
+    e.set_tool(Tool::Select);
+    assert_eq!(e.doc().objects.len(), 1);
+    let o = &e.doc().objects[0];
+    assert_eq!(o.style, StyleSlot::Callout.default_style());
+    let ObjectKind::Callout { rect, tail, .. } = o.kind else {
+        panic!("not a callout")
+    };
+    assert_eq!(tail, default_tail(Rect::new(100.0, 100.0, 200.0, 40.0)));
+    // One undo removes it.
+    e.undo();
+    assert_eq!(e.doc().objects, [] as [sc_core::Object; 0]);
+    e.redo();
+    // The tail handle moves only the tail.
+    let id = e.doc().objects[0].id;
+    e.select(Some(id));
+    drag(&mut e, tail, Point::new(500.0, 500.0));
+    let ObjectKind::Callout {
+        rect: r2, tail: t2, ..
+    } = e.doc().objects[0].kind
+    else {
+        panic!()
+    };
+    assert_eq!((r2, t2), (rect, Point::new(500.0, 500.0)));
+    // A click makes a default-width bubble; double-click edits an existing one.
+    e.set_tool(Tool::Callout);
+    e.pointer_down(Point::new(400.0, 50.0), 1.0);
+    e.pointer_up();
+    assert!((e.text_edit().unwrap().rect.width - DEFAULT_CALLOUT_WIDTH).abs() < 0.01);
+    e.escape();
+    e.double_click(Point::new(150.0, 110.0), 1.0);
+    assert_eq!(e.text_edit().unwrap().text, "Look here");
+}
+
+#[test]
+fn steps_count_up_and_renumber_when_one_is_deleted() {
+    let mut e = editor();
+    e.set_tool(Tool::Step);
+    for x in [50.0, 150.0, 250.0] {
+        e.pointer_down(Point::new(x, 50.0), 1.0);
+        e.pointer_up();
+    }
+    let values = |e: &EditorState| -> Vec<u32> {
+        e.doc()
+            .objects
+            .iter()
+            .filter_map(|o| match o.kind {
+                ObjectKind::Step { value, .. } => Some(value),
+                _ => None,
+            })
+            .collect()
+    };
+    assert_eq!(values(&e), [1, 2, 3]);
+    e.select(Some(e.doc().objects[0].id));
+    e.delete_selected();
+    assert_eq!(values(&e), [1, 2]);
+    e.undo();
+    assert_eq!(values(&e), [1, 2, 3], "one undo restores the numbering");
+    // Letters count separately.
+    e.tool_opts.sequence = sc_core::StepSequence::UpperLetters;
+    e.pointer_down(Point::new(350.0, 50.0), 1.0);
+    e.pointer_up();
+    assert_eq!(values(&e), [1, 2, 3, 1]);
+    // Pressing and dragging places and moves a badge in one step.
+    e.tool_opts.sequence = sc_core::StepSequence::Numbers;
+    drag(&mut e, Point::new(10.0, 300.0), Point::new(40.0, 320.0));
+    let ObjectKind::Step { center, .. } = e.doc().objects.last().unwrap().kind else {
+        panic!()
+    };
+    assert_eq!(center, Point::new(40.0, 320.0));
+    e.undo();
+    assert_eq!(values(&e), [1, 2, 3, 1]);
+}
+
+#[test]
+fn a_pen_stroke_is_one_object_added_on_release() {
+    let mut e = editor();
+    e.set_tool(Tool::Pen);
+    e.pointer_down(Point::new(0.0, 0.0), 1.0);
+    for i in 1..=50 {
+        #[allow(clippy::cast_precision_loss)]
+        e.pointer_drag(Point::new(i as f32 * 2.0, 0.0), 1.0);
+        assert!(
+            e.doc().objects.is_empty(),
+            "shown as a preview while drawing"
+        );
+    }
+    assert_eq!(e.pen_preview().unwrap().0.len(), 51);
+    e.pointer_drag(Point::new(100.0, 100.0), 1.0);
+    e.pointer_up();
+    let ObjectKind::Pen { points } = &e.doc().objects[0].kind else {
+        panic!()
+    };
+    // The straight run is simplified away.
+    assert_eq!(points.len(), 3);
+    e.undo();
+    assert!(e.doc().objects.is_empty() && !e.can_undo());
+}
+
+#[test]
+fn region_tools_draw_their_objects_with_their_options() {
+    let mut e = editor();
+    for (tool, check) in [
+        (Tool::Highlight, "Highlight"),
+        (Tool::Blur, "Blur"),
+        (Tool::Spotlight, "Spotlight"),
+        (Tool::Magnify, "Magnify"),
+    ] {
+        e.set_tool(tool);
+        e.select(None);
+        drag(&mut e, Point::new(10.0, 10.0), Point::new(60.0, 40.0));
+        let o = e.doc().objects.last().unwrap();
+        assert_eq!(
+            format!("{:?}", o.kind).split_whitespace().next().unwrap(),
+            check,
+            "{tool:?}"
+        );
+        assert_eq!(Some(&o.style), tool.slot().map(|s| e.styles.get(s)));
+    }
+    let ObjectKind::Magnify { source, rect, .. } = e.doc().objects[3].kind else {
+        panic!()
+    };
+    assert_eq!(source, Rect::new(10.0, 10.0, 50.0, 30.0));
+    assert!((zoom_of(source, rect) - 2.0).abs() < 1e-4);
+    // Changing the zoom of the selected magnifier changes its source, not its lens.
+    let mut o = e.current_options();
+    o.zoom = 4.0;
+    e.set_options(o, false);
+    let ObjectKind::Magnify {
+        source: s2,
+        rect: r2,
+        ..
+    } = e.doc().objects[3].kind
+    else {
+        panic!()
+    };
+    assert_eq!(r2, rect);
+    assert!((zoom_of(s2, r2) - 4.0).abs() < 1e-4);
+    // Blur strength and mode apply to a selected blur.
+    e.select(Some(e.doc().objects[1].id));
+    let mut o = e.current_options();
+    o.pixelate = true;
+    o.blur = 20.0;
+    e.set_options(o, false);
+    assert!(matches!(
+        e.doc().objects[1].kind,
+        ObjectKind::Blur {
+            radius: 20.0,
+            pixelate: true,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn locked_objects_cannot_be_picked_moved_or_restyled() {
+    let mut e = editor();
+    e.set_tool(Tool::Shape);
+    drag(&mut e, Point::new(10.0, 10.0), Point::new(60.0, 60.0));
+    let id = e.doc().objects[0].id;
+    e.toggle_locked(id);
+    e.set_tool(Tool::Select);
+    e.pointer_down(Point::new(30.0, 30.0), 1.0);
+    e.pointer_up();
+    assert!(e.selected().is_none(), "click goes through a locked object");
+    e.select(Some(id));
+    drag(&mut e, Point::new(30.0, 30.0), Point::new(90.0, 90.0));
+    e.select(Some(id));
+    let mut s = e.current_style().unwrap();
+    s.stroke_width = 20.0;
+    e.set_style(s, false);
+    e.delete_selected();
+    let o = &e.doc().objects[0];
+    assert_eq!(o.bounds(), Rect::new(10.0, 10.0, 50.0, 50.0));
+    assert!((o.style.stroke_width - 4.0).abs() < 0.01);
+    e.toggle_locked(id);
+    e.delete_selected();
+    assert_eq!(e.doc().objects, [] as [sc_core::Object; 0]);
+}
+
+#[test]
+fn restack_moves_one_step_and_stops_at_the_ends() {
+    let mut e = editor();
+    e.set_tool(Tool::Shape);
+    for x in [0.0, 100.0, 200.0] {
+        drag(&mut e, Point::new(x, 0.0), Point::new(x + 50.0, 50.0));
+    }
+    let ids: Vec<_> = e.doc().objects.iter().map(|o| o.id).collect();
+    e.restack(ids[0], true);
+    assert_eq!(e.doc().objects[1].id, ids[0]);
+    e.restack(ids[2], true);
+    assert_eq!(e.doc().objects[2].id, ids[2], "already at the front");
+    e.restack(ids[1], false);
+    assert_eq!(e.doc().objects[0].id, ids[1]);
+}
+
+#[test]
+fn the_picker_puts_a_colour_into_the_previous_tool_and_returns_to_it() {
+    let mut e = editor();
+    e.set_tool(Tool::Highlight);
+    e.set_tool(Tool::Picker);
+    e.pointer_down(Point::new(5.0, 5.0), 1.0);
+    e.pointer_up();
+    assert_eq!(e.take_pick(), Some(Point::new(5.0, 5.0)));
+    e.apply_pick(Color::rgb(1, 2, 3));
+    assert_eq!(e.tool(), Tool::Highlight);
+    assert_eq!(
+        e.styles.get(StyleSlot::Highlight).stroke,
+        Color::rgb(1, 2, 3)
+    );
 }
