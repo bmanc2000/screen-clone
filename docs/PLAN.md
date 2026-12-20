@@ -448,6 +448,9 @@ Notes:
 
 ## M4 Full toolset
 
+- [ ] First, split oversized modules with no behaviour change (one commit): `sc-app/src/output.rs`
+  (2,288 lines), `editor/mod.rs` (1,595), `editor/state.rs` (1,272), `library_window.rs` (1,205),
+  `main.rs` (1,168), `sc-format/src/lib.rs` (1,164); target under ~1,000 lines per file
 - [ ] Callout, step (auto-numbering), highlight, pen
 - [ ] Blur/pixelate, spotlight, magnify (parametric, re-rendered from base)
 - [ ] Effects: border, shadow, torn edge
