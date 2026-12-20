@@ -121,7 +121,9 @@ pub struct Opened {
 pub struct Saved {
     /// The editor generation of the document; see [`Export::generation`].
     pub generation: u64,
-    /// The document as sent, so the editor can tell later edits from saved ones.
+    /// The document as sent, so the editor can tell later edits from saved ones, with the id
+    /// it was written under: a save as a new capture gives it a fresh one, which the editor
+    /// takes on.
     pub doc: Document,
     pub path: PathBuf,
     /// The version of the annotations now in `path`.
@@ -189,6 +191,8 @@ pub struct PendingSaves {
     /// Captures sent and not yet reported back: [`CaptureJob::id`] → pixel bytes.
     capturing: HashMap<u64, u64>,
     limit: u64,
+    /// The output worker has stopped: nothing sent will report back, and nothing can be saved.
+    stopped: bool,
 }
 
 impl Default for PendingSaves {
@@ -211,6 +215,7 @@ impl PendingSaves {
             failed: Vec::new(),
             capturing: HashMap::new(),
             limit,
+            stopped: false,
         }
     }
 
@@ -232,8 +237,16 @@ impl PendingSaves {
         self.unsaved_bytes() > self.limit
     }
 
-    /// Why a capture is refused, when [`PendingSaves::is_full`].
+    /// Why a capture is refused: when [`PendingSaves::is_full`], or always once saving is
+    /// unavailable ([`PendingSaves::saving_stopped`]), since a capture could not be saved.
     pub fn refusal(&self) -> Option<String> {
+        if self.stopped {
+            return Some(format!(
+                "Capture refused: saving is unavailable because the output thread stopped (see \
+                 the log). {} capture(s) or earlier edits could not be saved.",
+                self.failed.len()
+            ));
+        }
         self.is_full().then(|| {
             let mib = self.unsaved_bytes() >> 20;
             if self.failed.is_empty() {
@@ -326,6 +339,20 @@ impl PendingSaves {
         again
     }
 
+    /// The tracked save `seq` could not be sent (the worker has stopped): it is failed again,
+    /// so it stays offered for retry instead of waiting forever for a result.
+    pub fn unsent(&mut self, seq: u64) {
+        if let Some(i) = self.waiting.iter().position(|e| e.seq == seq) {
+            let export = self.waiting.remove(i);
+            self.track_failed(export);
+        }
+    }
+
+    /// The output worker has stopped; see [`PendingSaves::refusal`].
+    pub fn saving_stopped(&mut self) {
+        self.stopped = true;
+    }
+
     /// A tracked document's path moved (to or from the trash).
     pub fn retarget(&mut self, from: &Path, to: &Path) {
         for e in self.waiting.iter_mut().chain(&mut self.failed) {
@@ -368,6 +395,9 @@ pub struct Worker {
     /// (by generation), so a save queued before the previous one reported back is not mistaken
     /// for a stale one, and an older save that arrives after a newer one is skipped.
     pub written: Arc<Mutex<HashMap<u64, (u64, String)>>>,
+    /// Runs just before a save re-checks its file and replaces it, to change the file there.
+    #[cfg(test)]
+    pub before_replace: Option<fn(&Path)>,
 }
 
 impl Worker {
@@ -385,6 +415,8 @@ impl Worker {
             moves: Arc::default(),
             created: Arc::default(),
             written: Arc::default(),
+            #[cfg(test)]
+            before_replace: None,
         }
     }
 }
@@ -478,13 +510,15 @@ impl Worker {
                         ))
                     }
                 }
-                Ok(Some((path, version, note))) => {
+                Ok(Some((path, version, note, id))) => {
                     tracing::info!(path = %path.display(), "document saved");
+                    let mut doc = export.doc;
+                    doc.id = id;
                     Done {
                         message: note.unwrap_or_else(|| format!("Saved {}", path.display())),
                         saved: Some(Saved {
                             generation: export.generation,
-                            doc: export.doc,
+                            doc,
                             path,
                             version,
                             seq: export.seq,
@@ -676,15 +710,17 @@ impl Worker {
     }
 
     /// Opens the existing file (its tags, favourite, document id and annotations version),
-    /// retrying briefly in case another program holds it.
-    fn current_file(path: &Path) -> Result<sc_format::Existing> {
+    /// retrying briefly in case another program holds it. Also returns the file's
+    /// [`file_stamp`] from just before it was read, so a change made after that is noticed.
+    fn current_file(path: &Path) -> Result<(sc_format::Existing, Option<FileStamp>)> {
         let mut last = None;
         for attempt in 0..3 {
             if attempt > 0 {
                 std::thread::sleep(Duration::from_millis(100));
             }
+            let stamp = file_stamp(path);
             match sc_format::open_existing(path) {
-                Ok(s) => return Ok(s),
+                Ok(s) => return Ok((s, stamp)),
                 Err(e) => last = Some(e),
             }
         }
@@ -725,7 +761,13 @@ impl Worker {
     /// what the user since changed or removed. The app drops an older failed save once a newer
     /// one is written ([`PendingSaves::finished`]); this covers one sent before that was known
     /// (Retry pressed while the newer save was queued).
-    fn save_document(&self, export: &Export) -> Result<Option<(PathBuf, String, Option<String>)>> {
+    ///
+    /// Encoding takes a while after the file was checked, so just before replacing it the
+    /// file's length and modification time are compared with those from before it was read;
+    /// if another program changed it meanwhile, the edits are saved as a new capture instead
+    /// (without assets carried from that file, which keeps them). Also returns the document id
+    /// written.
+    fn save_document(&self, export: &Export) -> Result<Option<SaveResult>> {
         // Rendered first, so the file is read as shortly as possible before it is replaced.
         let flat = flatten(export, &self.fonts)?;
         let (target, id) = self.target(export);
@@ -738,11 +780,14 @@ impl Worker {
         contents.document.id = id;
         // An unreadable file is not overwritten with the editor's possibly stale tags: the
         // save fails and is kept for retry.
-        let existing = match &target {
-            Some(path) if path.exists() => Some(Self::current_file(path)?),
-            _ => None,
+        let (existing, stamp) = match &target {
+            Some(path) if path.exists() => {
+                let (file, stamp) = Self::current_file(path)?;
+                (Some(file), stamp)
+            }
+            _ => (None, None),
         };
-        let decision = match &existing {
+        let mut decision = match &existing {
             Some(file) => self.decide(export, &contents.document, &file.summary),
             None => Decision::New("was moved or deleted"),
         };
@@ -750,19 +795,37 @@ impl Worker {
             return Ok(None);
         }
         // Assets come along only from a file of the same document.
-        let carry = existing
+        let mut carry = existing
             .filter(|f| contents.document.same_identity(&f.summary.document))
             .zip(id)
             .map(|(from, document)| sc_format::Carry { from, document });
         let mut note = None;
-        let path = if let (Decision::Replace, Some(path)) = (decision, target.clone()) {
+        let mut replaced = None;
+        if let (Decision::Replace, Some(path)) = (decision, target.clone()) {
             if let Some(c) = &carry {
                 let m = &mut contents.document.metadata;
                 m.tags.clone_from(&c.from.summary.document.metadata.tags);
                 m.favorite = c.from.summary.document.metadata.favorite;
             }
-            sc_format::save_carrying(&path, &contents, &flat, carry)
-                .with_context(|| format!("saving {}", path.display()))?;
+            let unchanged = || {
+                #[cfg(test)]
+                {
+                    if let Some(hook) = self.before_replace {
+                        hook(&path);
+                    }
+                }
+                stamp.is_some() && file_stamp(&path) == stamp
+            };
+            if sc_format::save_carrying_if(&path, &contents, &flat, carry.take(), unchanged)
+                .with_context(|| format!("saving {}", path.display()))?
+            {
+                replaced = Some(path);
+            } else {
+                decision = Decision::New("was changed elsewhere");
+                contents.document.metadata.clone_from(&export.doc.metadata);
+            }
+        }
+        let path = if let Some(path) = replaced {
             path
         } else {
             // Keep the tags the editor had: the new file is a separate capture, with its own id.
@@ -792,7 +855,7 @@ impl Worker {
             .unwrap_or_else(PoisonError::into_inner)
             .insert(export.generation, (export.seq, version.clone()));
         self.reindex(&path);
-        Ok(Some((path, version, note)))
+        Ok(Some((path, version, note, contents.document.id)))
     }
 
     /// Whether a save of `export` (as `doc`, with the id it has in the file) may replace the
@@ -898,6 +961,19 @@ impl Worker {
             Err(e) => Done::message(failed("updating the library", &e.into())),
         }
     }
+}
+
+/// What [`Worker::save_document`] wrote: the path, the annotations version, a message when it
+/// was saved as a new capture, and the document id written.
+type SaveResult = (PathBuf, String, Option<String>, Option<DocumentId>);
+
+/// A file's length and modification time, to tell whether it changed.
+type FileStamp = (u64, std::time::SystemTime);
+
+/// `path`'s [`FileStamp`], or `None` when it cannot be read.
+fn file_stamp(path: &Path) -> Option<FileStamp> {
+    let m = std::fs::metadata(path).ok()?;
+    Some((m.len(), m.modified().ok()?))
 }
 
 /// The file stem of `path`, as a display name.
@@ -1220,6 +1296,63 @@ mod tests {
         let again = w.run(Job::Save(Export { seq: 20, ..stale })).saved.unwrap();
         assert_eq!(again.path, saved_stale.path);
         assert_eq!(scln_files(w.dir.as_ref().unwrap()).len(), 2);
+    }
+
+    #[test]
+    fn a_file_changed_while_its_save_was_encoding_is_not_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut w = worker(dir.path());
+        let opened = w.run(Job::Capture(capture_job())).opened.unwrap();
+        let path = opened.path.clone().unwrap();
+        let old_id = opened.contents.document.id;
+        let mut edited = export_opened(&opened, 2);
+        edited.doc.objects.push(highlight(0.0));
+        // Another program (a second instance, OneDrive) rewrites the file after it was checked.
+        w.before_replace = Some(|p: &Path| std::fs::write(p, b"written elsewhere").unwrap());
+        let done = w.run(Job::Save(edited.clone()));
+        assert!(
+            done.message.contains("changed elsewhere"),
+            "{}",
+            done.message
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), b"written elsewhere");
+        let saved = done.saved.unwrap();
+        assert_ne!(saved.path, path, "saved as a new capture");
+        let back = sc_format::read(&saved.path).unwrap();
+        assert_eq!(back.document.objects, edited.doc.objects);
+        assert!(back.document.id.is_some() && back.document.id != old_id);
+        // The id written is reported back for the editor to take on.
+        assert_eq!(saved.doc.id, back.document.id);
+        // Without a change, the same document's next save replaces its new file.
+        w.before_replace = None;
+        let again = Export {
+            seq: 3,
+            path: Some(saved.path.clone()),
+            version: Some(saved.version),
+            doc: saved.doc,
+            ..edited
+        };
+        assert_eq!(w.run(Job::Save(again)).saved.unwrap().path, saved.path);
+    }
+
+    #[test]
+    fn a_save_that_cannot_be_sent_is_failed_again_and_captures_say_why() {
+        let c = Contents::new(Document::new(Size::new(1, 1)), RgbaImage::new(1, 1)).unwrap();
+        let mut p = PendingSaves::default();
+        p.track_failed(export_of(&c, None, 4));
+        assert!(p.refusal().is_none());
+        let again = p.retry();
+        assert_eq!(p.failed_count(), 0);
+        // The worker has stopped: the send fails.
+        p.saving_stopped();
+        p.unsent(again[0].seq);
+        assert_eq!(p.failed_count(), 1, "kept for retry, not waiting forever");
+        let why = p.refusal().unwrap();
+        assert!(why.contains("saving is unavailable"), "{why}");
+        // A stopped saver refuses every send.
+        let mut saver = spawn_saver(Worker::new(FontBook::bundled(), false, None, None), drop);
+        assert!(saver.finish(Duration::from_secs(10)));
+        assert!(!saver.send(Job::Shutdown));
     }
 
     #[test]

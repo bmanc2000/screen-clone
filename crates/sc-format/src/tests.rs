@@ -790,6 +790,51 @@ fn skipped_assets_of_unknown_objects_are_carried_byte_for_byte() {
     }
 }
 
+#[test]
+fn carried_assets_stop_at_the_size_cap() {
+    // Two orphan assets of 100 stored bytes each, kept for an unknown object; a cap of 150
+    // carries the first and drops the second, from both the archive and its manifest.
+    let first = (sha256_hex(b"first"), vec![1_u8; 100]);
+    let second = (sha256_hex(b"second"), vec![2_u8; 100]);
+    let bytes = rewrite(&archive(&contents()), |n, d| {
+        Some(if n == DOCUMENT {
+            let mut v: serde_json::Value = serde_json::from_slice(&d).unwrap();
+            let objects = v["objects"].as_array_mut().unwrap();
+            objects.push(serde_json::json!({"type": "sticker"}));
+            serde_json::to_vec(&v).unwrap()
+        } else {
+            d
+        })
+    });
+    let bytes = {
+        let mut z = ZipWriter::new_append(Cursor::new(bytes)).unwrap();
+        let stored = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+        for (hash, data) in [&first, &second] {
+            z.start_file(asset_name(hash), stored).unwrap();
+            z.write_all(data).unwrap();
+        }
+        z.finish().unwrap().into_inner()
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("cap.scln");
+    std::fs::write(&path, &bytes).unwrap();
+    let c = read(&path).unwrap();
+    let mut carry = Carry {
+        from: open_existing(&path).unwrap(),
+        document: c.document.id.unwrap(),
+    };
+    let out = write_archive(Cursor::new(Vec::new()), &c, &c.base, Some(&mut carry), 150)
+        .unwrap()
+        .into_inner();
+    let names = entry_names(&out);
+    let manifest: Manifest = serde_json::from_slice(&read_entry(&out, MANIFEST)).unwrap();
+    assert!(names.contains(&asset_name(&first.0)));
+    assert!(manifest.parts.contains(&asset_name(&first.0)));
+    assert!(!names.contains(&asset_name(&second.0)), "over the cap");
+    assert!(!manifest.parts.contains(&asset_name(&second.0)));
+    assert_eq!(read_from(Cursor::new(out)).unwrap().document, c.document);
+}
+
 /// The decompressed bytes of entry `name`.
 fn read_entry(bytes: &[u8], name: &str) -> Vec<u8> {
     let mut a = ZipArchive::new(Cursor::new(bytes)).unwrap();

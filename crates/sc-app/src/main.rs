@@ -448,7 +448,7 @@ impl App {
     /// is offered for retry. A capture that could not be written is kept for retry too.
     fn open_in_editor(&mut self, ctx: &egui::Context, opened: output::Opened) {
         if let Some(save) = switch_document(&mut self.editor, &mut self.pending, ctx, opened) {
-            self.send(output::Job::Save(save));
+            self.send_save(save);
         }
         if self.pending.failed_count() > 0 {
             self.editor.set_alert(Some(format!(
@@ -535,7 +535,7 @@ impl App {
         let mut last = self.pending.retry();
         last.extend(self.editor.take_unsaved());
         for e in last {
-            self.send(output::Job::Save(e));
+            self.send_save(e);
         }
         if !self.saver.finish(QUIT_TIMEOUT) {
             tracing::error!("quitting before every save finished; see the errors above");
@@ -546,12 +546,25 @@ impl App {
         self.try_send(job);
     }
 
-    /// Queues `job` for the worker. False (with a status) when the worker has stopped.
+    /// Queues `job` for the worker. False (with a status) when the worker has stopped; from
+    /// then on captures are refused (see [`output::PendingSaves::refusal`]).
     fn try_send(&mut self, job: output::Job) -> bool {
         let sent = self.saver.send(job);
         if !sent {
             tracing::error!("the output thread has stopped");
+            self.pending.saving_stopped();
             self.set_status("Saving is unavailable; see the log");
+        }
+        sent
+    }
+
+    /// Sends a save tracked in `pending`; if it cannot be sent it is failed again, kept for
+    /// retry, rather than waiting forever for a result.
+    fn send_save(&mut self, export: editor::Export) -> bool {
+        let seq = export.seq;
+        let sent = self.try_send(output::Job::Save(export));
+        if !sent {
+            self.pending.unsent(seq);
         }
         sent
     }
@@ -597,10 +610,17 @@ impl App {
                 }
             }
             editor::Action::RetrySaves => {
+                let mut all_sent = true;
                 for e in self.pending.retry() {
-                    self.send(output::Job::Save(e));
+                    all_sent &= self.send_save(e);
                 }
-                self.editor.set_alert(None);
+                self.editor.set_alert((!all_sent).then(|| {
+                    format!(
+                        "Saving is unavailable because the output thread stopped (see the log). \
+                         {} capture(s) or earlier edits could not be saved.",
+                        self.pending.failed_count()
+                    )
+                }));
             }
             editor::Action::QuickExport => {
                 if let Some(e) = self.editor.export() {

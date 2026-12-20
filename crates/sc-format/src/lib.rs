@@ -315,27 +315,54 @@ pub struct Carry {
 
 impl Carry {
     /// The `assets/` entry names to copy from `from`: none unless `doc` has unknown objects
-    /// and `from` holds the same document; never one in `written`.
-    fn names(&self, doc: &Document, written: &[(String, &Arc<[u8]>)]) -> Vec<String> {
+    /// and `from` holds the same document; never one in `written`. They are taken in archive
+    /// order while their compressed sizes add up to at most `cap`; the rest are dropped with a
+    /// warning, so a crafted file cannot grow the in-memory archive without limit.
+    fn names(
+        &mut self,
+        doc: &Document,
+        written: &[(String, &Arc<[u8]>)],
+        cap: u64,
+    ) -> Result<Vec<String>> {
         if doc.unknown_objects.is_empty() {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         if self.from.summary.document.id != Some(self.document) {
             tracing::warn!("not carrying assets from a file that holds another document");
-            return Vec::new();
+            return Ok(Vec::new());
         }
-        let mut names: Vec<String> = self
-            .from
-            .archive
-            .zip
-            .file_names()
+        let zip = &mut self.from.archive.zip;
+        let mut names: Vec<String> = Vec::new();
+        let (mut total, mut dropped, mut dropped_bytes) = (0_u64, 0_usize, 0_u64);
+        for i in 0..zip.len() {
+            let entry = zip.by_index_raw(i)?;
             // Names were checked when the archive was opened.
-            .filter_map(|n| n.ok().map(std::borrow::Cow::into_owned))
-            .filter(|n| asset_hash(n).is_some() && !written.iter().any(|(w, _)| w == n))
-            .collect();
+            let name = entry.name()?.into_owned();
+            if asset_hash(&name).is_none()
+                || written.iter().any(|(w, _)| *w == name)
+                || names.contains(&name)
+            {
+                continue;
+            }
+            let size = entry.compressed_size();
+            if total.saturating_add(size) > cap {
+                dropped += 1;
+                dropped_bytes = dropped_bytes.saturating_add(size);
+                continue;
+            }
+            total += size;
+            names.push(name);
+        }
+        if dropped > 0 {
+            tracing::warn!(
+                dropped,
+                bytes = dropped_bytes,
+                cap,
+                "not carrying assets beyond the size cap"
+            );
+        }
         names.sort_unstable();
-        names.dedup();
-        names
+        Ok(names)
     }
 }
 
@@ -346,15 +373,17 @@ impl Carry {
 /// When the document is invalid, does not match the base image, refers to a missing asset, or
 /// writing fails.
 pub fn write_to<W: Write + Seek>(w: W, contents: &Contents, flattened: &RgbaImage) -> Result<W> {
-    write_archive(w, contents, flattened, None)
+    write_archive(w, contents, flattened, None, MAX_TOTAL_BYTES)
 }
 
-/// [`write_to`], carrying assets from an existing file of the same document; see [`Carry`].
+/// [`write_to`], carrying assets from an existing file of the same document (see [`Carry`]),
+/// at most `carry_cap` compressed bytes of them.
 fn write_archive<W: Write + Seek>(
     w: W,
     contents: &Contents,
     flattened: &RgbaImage,
-    carry: Option<&mut Carry>,
+    mut carry: Option<&mut Carry>,
+    carry_cap: u64,
 ) -> Result<W> {
     let doc = &contents.document;
     let doc_json = doc.to_json()?;
@@ -383,9 +412,10 @@ fn write_archive<W: Write + Seek>(
         }
         assets.push((asset_name(hash), bytes));
     }
-    let carried = carry
-        .as_deref()
-        .map_or_else(Vec::new, |c| c.names(doc, &assets));
+    let carried = match carry.as_deref_mut() {
+        Some(c) => c.names(doc, &assets, carry_cap)?,
+        None => Vec::new(),
+    };
     let entry_count = 6 + assets.len() + carried.len();
     if entry_count > MAX_ENTRIES {
         return Err(FormatError::TooManyEntries(entry_count));
@@ -465,12 +495,39 @@ pub fn save_carrying(
     path: &Path,
     contents: &Contents,
     flattened: &RgbaImage,
-    mut carry: Option<Carry>,
+    carry: Option<Carry>,
 ) -> Result<()> {
-    let bytes =
-        write_archive(Cursor::new(Vec::new()), contents, flattened, carry.as_mut())?.into_inner();
+    save_carrying_if(path, contents, flattened, carry, || true).map(|_| ())
+}
+
+/// [`save_carrying`], but only if `unchanged` (called after the archive is encoded, just
+/// before `path` is replaced) returns true; otherwise nothing is written and the result is
+/// `Ok(false)`. Lets a caller re-check that the file it read before the (slow) encoding was
+/// not changed meanwhile.
+///
+/// # Errors
+/// See [`save`].
+pub fn save_carrying_if(
+    path: &Path,
+    contents: &Contents,
+    flattened: &RgbaImage,
+    mut carry: Option<Carry>,
+    unchanged: impl FnOnce() -> bool,
+) -> Result<bool> {
+    let bytes = write_archive(
+        Cursor::new(Vec::new()),
+        contents,
+        flattened,
+        carry.as_mut(),
+        MAX_TOTAL_BYTES,
+    )?
+    .into_inner();
     drop(carry);
-    atomic::write_replace(path, |w| w.write_all(&bytes)).map_err(io_err(path))
+    if !unchanged() {
+        return Ok(false);
+    }
+    atomic::write_replace(path, |w| w.write_all(&bytes)).map_err(io_err(path))?;
+    Ok(true)
 }
 
 /// Saves `contents` as a new file `dir/stem.scln` (or `stem_2.scln`… if taken) and returns its
@@ -498,8 +555,14 @@ pub fn save_new_carrying(
     flattened: &RgbaImage,
     mut carry: Option<Carry>,
 ) -> Result<PathBuf> {
-    let bytes =
-        write_archive(Cursor::new(Vec::new()), contents, flattened, carry.as_mut())?.into_inner();
+    let bytes = write_archive(
+        Cursor::new(Vec::new()),
+        contents,
+        flattened,
+        carry.as_mut(),
+        MAX_TOTAL_BYTES,
+    )?
+    .into_inner();
     drop(carry);
     atomic::write_new(dir, stem, EXTENSION, |w| w.write_all(&bytes)).map_err(io_err(dir))
 }

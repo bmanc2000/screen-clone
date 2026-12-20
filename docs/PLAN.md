@@ -304,7 +304,7 @@ Notes:
 - [x] Library window: sidebar filters, grid/list, details panel, actions
 - [x] Editor filmstrip of recent captures
 - [x] Captures saved as `.scln` before the editor opens
-- [ ] Independent code review; findings addressed
+- [x] Independent code review; findings addressed
 
 Notes:
 
@@ -404,6 +404,33 @@ Notes:
     20 ms in a debug build at 5000 captures; revisit if libraries grow much larger). A missing
     file is saved as a new capture rather than failing the save, so edits are never stuck in
     memory.
+
+- 2026-12-19 (review rounds 2-5, `/bc-code-review` on PR #3; resolutions posted per round):
+  the guard against overwriting is now the document's identity, not its path.
+  - Round 2 (14 rows): a capture whose file could not be written is kept as a failed save for
+    Retry and quit; a save replaces its file only when the file's `document.json` hash matches
+    the version the save started from, else it is saved as a new capture; `--open` resolves
+    relative paths; a file deleted with saves queued gives one new capture, not several;
+    assets of unknown objects are kept; PNG decoding counts against the memory budget; stale
+    leftovers are cleaned only at start-up.
+  - Round 3: an older retry arriving after a newer save of the same document is skipped, not
+    saved as a copy; the move map is not followed while a file exists at the old path; skipped
+    assets of unknown objects are carried raw from the same document's file; the 512 MiB
+    capture cap counts failed, waiting and in-flight saves and captures; `.scln` PNGs must be
+    8-bit RGBA, and the decoded buffer is reserved against the allocation limit.
+  - Round 4: every document carries a UUID in `document.json` and a save replaces a file only
+    when the ids match (then the version check), so a stale path can never overwrite another
+    capture; assets are carried only from a file with the same id; PNG `max_alloc` is set to
+    the slack before the header is read.
+  - Round 5: just before replacing, a save re-checks the file's length and modification time
+    from before it was read and saves as a new capture if another program changed it; carried
+    raw assets are capped at 1 GiB compressed in total; a save that cannot be sent (worker
+    stopped) is failed again for retry, and captures are then refused with "saving is
+    unavailable"; the editor takes on the id a save was actually written under. Tests for each
+    (`task test`: 279 passed, 6 skipped).
+  - Declined: rendering before the decision costs time on superseded retries only; a
+    single-instance guard (see the decisions log in ARCHITECTURE.md for the cross-process
+    limit that remains).
 
 ## M4 Full toolset
 

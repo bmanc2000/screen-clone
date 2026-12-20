@@ -158,6 +158,8 @@ assets/<sha256>.png   cursor and any other bitmap object
   256 paths become a full sync.
 - Archives decompress at most 1 GiB in total; assets at most 32 MiB and thumbnails 16 MiB
   each. Thumbnails larger than 320 × 2048 are refused before decoding.
+  Assets carried raw into a save (see the decisions log) total at most 1 GiB compressed; the
+  rest are dropped with a warning.
 
 ## UI
 
@@ -230,4 +232,6 @@ assets/<sha256>.png   cursor and any other bitmap object
 | 2026-12-19 | Skipped assets of unknown objects are carried with `raw_copy_file` from the same document's file; readable ones are still also kept in memory | Raw copy keeps over-limit or corrupt assets byte for byte; the in-memory copies cover a source file that has gone |
 | 2026-12-19 | PNG `max_alloc` is set to the 16 MiB slack before the header is read | `image` passes `max_alloc` to `png` only at construction, and iCCP is inflated while the header is read |
 | 2026-12-19 | The 512 MiB capture cap counts failed, waiting and in-flight saves and captures | Retry moved failed saves to an uncounted list, so Retry + capture could grow memory without limit |
-| 2026-12-19 | No single-instance guard yet | A named mutex needs Win32 FFI (`unsafe`) or a new crate, and a guard alone would break `--open`/`--capture` while the tray app runs (needs forwarding to the running instance). Remaining risk: within one process a stale path can no longer overwrite another capture, but across two processes a narrow race remains inside one save's read-to-rename window, and two processes saving the same document lose edits to the last writer |
+| 2026-12-19 | No single-instance guard yet | A named mutex needs Win32 FFI (`unsafe`) or a new crate, and a guard alone would break `--open`/`--capture` while the tray app runs (needs forwarding to the running instance). Remaining risk: within one process a stale path can no longer overwrite another capture, but across two processes a narrow race remains inside one save's read-to-rename window, and two processes saving the same document lose edits to the last writer. Since 2026-12-19 a save re-checks the file's length and modification time just before the rename, which narrows that window to the re-check and the rename; file times are only as fine as the system timer, so it is not a guarantee |
+| 2026-12-19 | Just before replacing a file, a save compares its length and modification time with those from before it was read; a change saves the edits as a new capture | Encoding takes seconds after the check, long enough for OneDrive restoring a version or another program to write the file. The new capture carries no raw assets from the changed file, which keeps them |
+| 2026-12-19 | Assets carried raw total at most 1 GiB compressed per save | They are copied into an in-memory archive; a crafted multi-GB orphan must not crash the save |
