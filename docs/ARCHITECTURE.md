@@ -37,6 +37,27 @@ sc-app ──┬──> sc-capture ──┐
 | `sc-capture` | `CaptureBackend` trait, Windows backend (monitors, windows, DPI, cursor), fake backend for tests | `xcap`, `windows-sys`, `image` |
 | `sc-app` | Tray, global hotkeys, overlay, editor and library UI, settings | `eframe`/`egui`, `global-hotkey`, `tray-icon`, `arboard`, `jiff`, `rfd`; `egui_kittest` and `tempfile` for tests |
 
+### Module layout (files kept under ~1,000 lines)
+
+- `sc-format/src`: `lib.rs` (constants, errors, `Manifest`, `Contents`, hashing, PNG and thumbnail
+  encoding), `read.rs` (`Archive` with its limits, image decoding, read entry points, `update_metadata`),
+  `write.rs` (`Carry`, archive encoding, the `save*` functions), `existing.rs` (`Existing`,
+  `Fingerprint`), `atomic.rs`, `tests.rs`. Public paths are unchanged (re-exported from `lib.rs`).
+- `sc-app/src`: `main.rs` (the `App`), `cli.rs` (arguments, `--open`, backend), `shell.rs`
+  (library index, Explorer, tray icon, window helpers), `output/` (`mod.rs` job types and `Worker`,
+  `pending.rs` `PendingSaves`, `saver.rs` the worker thread), `editor/` (`mod.rs`, `canvas.rs`,
+  `frame.rs` the Image size and effects window and its canvas preview, `icons.rs`,
+  `properties/{mod,options,presets,layers}.rs`, `state/{mod,tools,text,create,handles}.rs`,
+  `view.rs`, `widgets.rs`), `presets.rs` (saved presets), `library_window.rs` with
+  `library_window/{filter,paint}.rs`. Tests sit in `tests.rs` beside each.
+- `sc-core/src`: `lib.rs` (`Document`), `object.rs` (kinds and their limits), `slot.rs`
+  (`StyleSlot`: per-tool default styles), `effects.rs` (effects, output scale and their limits),
+  `style.rs`, `geometry.rs`, `command.rs`.
+- `sc-render/src`: `lib.rs` (`flatten`, `render_region`, encoding), `draw.rs` (vector objects,
+  text, callouts, steps), `redact.rs` (blur, pixelate, magnify, spotlight, highlight blending,
+  the patch cache), `effects.rs` (scale, padding, border, torn edge, shadow, editor preview),
+  `text.rs`.
+
 ### Dependency rules
 
 - Lower crates never depend on higher ones; `sc-core` depends on nothing in the workspace.
@@ -65,7 +86,7 @@ sc-app ──┬──> sc-capture ──┐
 A ZIP archive (PNG entries stored, JSON deflated):
 
 ```
-manifest.json     formatVersion, appVersion, part list
+manifest.json     formatVersion, appVersion, renderer level, part list
 document.json     document id, canvas size, crop, effects, objects in z-order
 metadata.json     capture time, source app, window title, URL, monitor, DPI
 base.png          original pixels, never modified
@@ -84,10 +105,33 @@ assets/<sha256>.png   cursor and any other bitmap object
   save and load and rejects non-finite or negative geometry.
 - Coordinates are base-image pixels. Bitmaps are referenced by hash, never Base64 in JSON.
 - Blur, spotlight and magnify store parameters and re-render from `base.png`.
+- Since M4, `document.json` may carry `effects` (`padding {size, color}`, `border {width,
+  color}`, `tornEdge {top, right, bottom, left, depth}`, `shadow {offsetX, offsetY, blur,
+  color}`, each left out when off) and `scale` (output scale, left out at 1). Both are
+  additive within format version 1, so the version stays 1; older builds ignore them (and
+  would drop them on save). `flattened.png` and the thumbnail are rendered with them, so
+  `flattened.png` may be larger than the canvas: readers accept up to the document's
+  `output_size()`. Object kinds are unchanged (M3 already knew every type).
+- Every parameter read from a file is range-checked by `Document::validate` (rejecting the
+  file): blur radius 0–250, step value 1–99,999, at most 100,000 pen points, stroke width and
+  font size up to 1,000, spotlight darkness 0–1, padding up to 1,000 px, border 200, torn
+  depth 100, shadow blur 100 and offset ±100, scale 0.05–8; with any effect or an upscale the
+  whole canvas's export must fit 16,384 px a side and 64 MP. The renderer clamps further
+  (blur at least 10 px, pixelate blocks at least 8 px, magnification at most 32×; a document holds at most 5,000 objects).
+- **Redaction.** Blur and pixelate patches are computed from the base, snapped outwards to
+  whole pixels and drawn opaque whatever the object's opacity; every pixelate block averages a
+  full block-sized window; magnifiers sample the base with every visible redaction applied. So
+  `flattened.png`, the thumbnail, exports and the clipboard never hold the original pixels
+  under a visible blur. `base.png` deliberately keeps them (that is what keeps the blur
+  editable), so a `.scln` file is not safe to share as a redacted image; the editor and the
+  README say so. A hidden blur hides nothing.
 - `formatVersion` major bumps are rejected with a clear error; unknown fields within a major are
   ignored. Saves are atomic (temp file in the same folder, then rename).
 - `manifest.json` has its own `formatVersion` (archive layout, currently 1) besides
-  `document.json`'s; both are checked. Unknown entries are ignored.
+  `document.json`'s; both are checked. Unknown entries are ignored. `renderer` is the level of
+  the build that wrote `flattened.png` and the thumbnail (`sc_format::RENDERER_LEVEL`, 2 from M4);
+  Copy, Export and thumbnails use the stored renders only when it is at least this build's level
+  (a missing stamp counts as 0), and otherwise render the document again.
 - `metadata.json` also holds the library's `tags` and `favorite`, so they live in the file and
   survive an index rebuild. A tag or favourite change rewrites only `metadata.json`, copying
   the other entries raw. Saving from the editor keeps the tags and favourite already in the
@@ -239,4 +283,18 @@ assets/<sha256>.png   cursor and any other bitmap object
 | 2026-12-19 | The re-check before a replace also compares the document id and a hash of `document.json` + `metadata.json` (`sc_format::Fingerprint`), after the length and time; a file that cannot be read to tell is reported as such | Length and time can stay the same across a change (FAT32 2 s times, tools that restore mtimes). Both entries are small |
 | 2026-12-19 | Carried assets are chosen from the central directory (each counted with its comment and extra fields toward the caps); only those entries are opened, and one that cannot be opened, overruns the central directory or fails to copy is dropped (the save is encoded again without carried assets) rather than failing the save | One damaged entry must not make every save of a file fail; a raw copy of an entry claiming more data than the file holds would write a damaged entry |
 | 2026-12-19 | When the re-check declines a replace, the new capture carries assets from the archive just encoded (in memory), not from the changed file; carried bytes are also dropped if the open file was changed in place while they were copied, and then the fallback new capture lacks the unknown objects' assets (the original file is not replaced and keeps them) | Another program may have rewritten the file in place, and the open handle then reads its new bytes. Residual: a change during the copy that keeps length, time and fingerprint goes unnoticed; it can only affect assets of unknown objects. Rebuilding the carry from the changed file was declined (M3 review round 7): unknown object types exist only in future builds, and nothing is lost |
+| 2026-12-20 | Effects and output scale are document parameters applied after the annotations, not edits to `base.png` | Keeps the capture untouched and every effect editable, like blur |
+| 2026-12-20 | `effects` and `scale` added within `document.json` format version 1 | Additive; M3 builds ignore them. Risk accepted: an M3 build re-saving an M4 file drops the effects, and would draw blurs as placeholders in its `flattened.png` (only a downgrade does this) |
+| 2026-12-20 | Redaction is always opaque and pixel-snapped; magnifiers sample the redacted base | No opacity, anti-aliased edge or lens may show a pixel a blur hides |
+| 2026-12-20 | Spotlights render together, dimming outside the union of their rectangles | Spec: "one or more rectangles"; drawing each alone would dim the others' areas |
+| 2026-12-20 | Highlights multiply over light pixels and screen over dark ones | A multiply marker vanishes on dark screenshots; the spec wants defaults that read on both |
+| 2026-12-20 | Default styles per object family live in `sc_core::StyleSlot` | One source for the editor, presets and golden images |
+| 2026-12-20 | Presets saved as JSON in `%APPDATA%\ScreenClone\presets.json`, defaults per slot | Settings window comes in M5; a missing or broken file must never block the editor |
+| 2026-12-20 | Strong blurs run on a box-averaged copy; `sc-render` is opt-level 2 in dev | A 1080p blur took over a second unoptimised; now 72 ms uncached, ~11 ms cached at 4K |
+| 2026-12-20 | Pen strokes are collected outside the document and inserted once on release | Replacing a growing point list per move is quadratic |
 | 2026-12-19 | When the output worker stops, saves waiting for a result become failed and captures in flight are reported lost; `snapshot` checks the worker is alive before freezing | Nothing would ever report on them, and a capture must be refused before the user frames it, not after |
+| 2026-12-20 | `manifest.json` carries `renderer: 2`, written by every save; stored `flattened.png` and thumbnail are trusted only at that level or above, else the document is rendered again. No format major bump | An older build re-saving an M4 file writes placeholder blurs over the original text and no stamp; those renders must never reach Copy or Export. Older builds still open M4 files (accepted), but their renders are ignored |
+| 2026-12-20 | Blur floor 10 px, pixelate floor 8 px (lower stored values are raised when rendering, not rejected); at most 5,000 objects per document | 4 px left text legible; each blur or magnifier costs a pass over the base, so a crafted object count must not hang or exhaust memory |
+| 2026-12-20 | An editor layer wider than the GPU texture limit is drawn downscaled, never dropped; the effects preview likewise | A dropped layer would hide every blur on the canvas |
+| 2026-12-20 | Presets save through one serialised writer that writes only the newest JSON per path, via `atomic::write_replace`; egui sliders and drag values use `SliderClamping::Edits` / `clamp_existing_to_range(false)` and act only when changed | Overlapping saves could truncate `presets.json`; clamping an existing value to a UI range rewrote documents just by opening a window or selecting an object |
+| 2026-12-20 | `Patches` is keyed by redaction parameters only, not base identity | Sound because each base image owns one cache; a caller that swaps the base must make a new one (commented in `redact.rs`) |

@@ -40,7 +40,9 @@ impl std::fmt::Debug for Thumbnails {
 pub fn load(path: &Path) -> Option<ColorImage> {
     let bytes = match sc_format::read_thumbnail(path) {
         Ok(Some(b)) => b,
-        Ok(None) => return None,
+        // Missing, or stored by an older renderer that drew this document differently: render
+        // the document again.
+        Ok(None) => return render(path),
         Err(e) => {
             tracing::debug!(path = %path.display(), error = %e, "no thumbnail");
             return None;
@@ -49,6 +51,20 @@ pub fn load(path: &Path) -> Option<ColorImage> {
     decode(&bytes)
         .inspect_err(|e| tracing::debug!(path = %path.display(), error = %e, "bad thumbnail"))
         .ok()
+}
+
+/// A thumbnail made by rendering the document, for files whose stored one cannot be trusted.
+fn render(path: &Path) -> Option<ColorImage> {
+    static FONTS: std::sync::OnceLock<sc_render::FontBook> = std::sync::OnceLock::new();
+    let c = sc_format::read(path).ok()?;
+    let img = sc_render::flatten(
+        &c.document,
+        &c.base,
+        FONTS.get_or_init(sc_render::FontBook::bundled),
+    )
+    .ok()?;
+    let bytes = sc_format::thumbnail(&img).ok()?;
+    decode(&bytes).ok()
 }
 
 /// Decodes thumbnail bytes, refusing anything larger than a thumbnail can be (320 × 2048)

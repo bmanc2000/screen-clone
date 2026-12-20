@@ -3874,6 +3874,8 @@ dependencies = [
  "sc-format",
  "sc-library",
  "sc-render",
+ "serde",
+ "serde_json",
  "tempfile",
  "tracing",
  "tracing-subscriber",

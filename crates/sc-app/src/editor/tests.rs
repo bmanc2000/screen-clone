@@ -84,6 +84,85 @@ fn tool_shortcuts_switch_tools() {
 }
 
 #[test]
+fn every_tool_has_a_working_shortcut_and_rail_button() {
+    let mut h = harness();
+    for t in Tool::ALL {
+        let key = Key::from_name(&t.shortcut().to_string()).unwrap();
+        h.key_press(key);
+        h.run();
+        assert_eq!(tool(&h), t, "{key:?}");
+        // The picker hands back to the tool before it; reset through Select.
+        h.key_press(Key::V);
+        h.run();
+        h.get_by_label(&format!("{} ({})", t.label(), t.shortcut()))
+            .click();
+        h.run();
+        assert_eq!(tool(&h), t, "rail button");
+        h.key_press(Key::V);
+        h.run();
+    }
+}
+
+#[test]
+fn the_effects_window_sets_a_border_and_the_export_grows() {
+    let mut h = harness();
+    h.key_press_modifiers(Modifiers::COMMAND | Modifiers::ALT, Key::I);
+    h.run();
+    // The row's label and its switch share the name; the switch comes second.
+    h.query_all_by_label("Border").last().unwrap().click();
+    h.run();
+    let doc = h.state().editor.state().unwrap().doc().clone();
+    let b = doc.effects.border.expect("border on");
+    assert_eq!(
+        (doc.output_size().width, doc.output_size().height),
+        (400 + 2 * b.width, 300 + 2 * b.width)
+    );
+    h.key_press_modifiers(Modifiers::COMMAND, Key::Z);
+    h.run();
+    assert!(h.state().editor.state().unwrap().doc().effects.is_none());
+}
+
+#[test]
+fn blur_drawn_on_the_canvas_can_be_locked_from_the_layers_list() {
+    let mut h = harness();
+    h.key_press(Key::B);
+    h.run();
+    let (a, b) = (screen(&h, 100.0, 100.0), screen(&h, 200.0, 150.0));
+    drag(&mut h, a, b);
+    let doc = h.state().editor.state().unwrap().doc().clone();
+    assert!(matches!(doc.objects[0].kind, ObjectKind::Blur { .. }));
+    h.get_by_label("Lock").click();
+    h.run();
+    assert!(h.state().editor.state().unwrap().doc().objects[0].locked);
+    h.key_press(Key::Delete);
+    h.run();
+    assert_eq!(objects(&h), 1, "a locked object is not deleted");
+}
+
+#[test]
+fn presets_apply_and_save_per_tool() {
+    let mut h = harness();
+    h.key_press(Key::A);
+    h.run();
+    h.get_by_label("Preset 2").click();
+    h.run();
+    let style = |h: &Harness<'_, TestApp>| h.state().editor.state().unwrap().current_style();
+    assert_eq!(style(&h).unwrap().stroke, sc_core::Color::HIGHLIGHT_YELLOW);
+    h.get_by_label("#22A06B").click();
+    h.run();
+    h.get_by_label("Save preset").click();
+    h.run();
+    let saved = h.state().editor.presets().of(sc_core::StyleSlot::Arrow);
+    assert_eq!(saved.len(), 5);
+    assert_eq!(saved.last(), style(&h).as_ref());
+    // Other tools keep their own presets.
+    assert_eq!(
+        h.state().editor.presets().of(sc_core::StyleSlot::Pen).len(),
+        3
+    );
+}
+
+#[test]
 fn tool_rail_buttons_switch_tools() {
     let mut h = harness();
     h.get_by_label("Shape (R)").click();
@@ -372,6 +451,7 @@ fn layer_timing() {
             start.elapsed().as_secs_f64() * 1000.0 / 5.0
         );
     };
+    let patches = sc_render::Patches::default();
     let upload = |pm: &sc_render::Pixmap| {
         let _ = egui::ColorImage::from_rgba_premultiplied(
             [pm.width() as usize, pm.height() as usize],
@@ -379,20 +459,60 @@ fn layer_timing() {
         );
     };
     time("before: full-res layer of every object per move", &|| {
-        let pm = sc_render::render_region(&doc, &pixels, full, 1.0, &fonts, &|_| true).unwrap();
+        let pm = sc_render::render_region(&doc, &pixels, full, 1.0, &fonts, &patches, &|_| true)
+            .unwrap();
         upload(&pm);
     });
     let active = &doc.objects[15];
     let around = PixelRect::covering(sc_render::paint_bounds(active), w, h).unwrap();
     time("after: tile around the dragged object per move", &|| {
-        let pm = sc_render::render_region(&doc, &pixels, around, 1.0, &fonts, &|_| true).unwrap();
+        let pm = sc_render::render_region(&doc, &pixels, around, 1.0, &fonts, &patches, &|_| true)
+            .unwrap();
         upload(&pm);
     });
     time(
         "after: static layer at fit zoom (0.25), once per drag",
         &|| {
             let pm =
-                sc_render::render_region(&doc, &pixels, full, 0.25, &fonts, &|_| true).unwrap();
+                sc_render::render_region(&doc, &pixels, full, 0.25, &fonts, &patches, &|_| true)
+                    .unwrap();
+            upload(&pm);
+        },
+    );
+    // A large blur (a quarter of the image) and a magnifier: computed once, then cached.
+    let mut blurred = doc.clone();
+    blurred
+        .objects
+        .push(sc_core::Object::new(sc_core::ObjectKind::Blur {
+            rect: sc_core::Rect::new(100.0, 100.0, 1920.0, 1080.0),
+            radius: 24.0,
+            pixelate: false,
+        }));
+    blurred
+        .objects
+        .push(sc_core::Object::new(sc_core::ObjectKind::Magnify {
+            source: sc_core::Rect::new(500.0, 500.0, 200.0, 120.0),
+            rect: sc_core::Rect::new(2500.0, 400.0, 600.0, 360.0),
+            circle: true,
+        }));
+    time(
+        "blur 1920×1080 r24, not cached (static layer at 0.25)",
+        &|| {
+            let fresh = sc_render::Patches::default();
+            let pm =
+                sc_render::render_region(&blurred, &pixels, full, 0.25, &fonts, &fresh, &|_| true)
+                    .unwrap();
+            upload(&pm);
+        },
+    );
+    time(
+        "blur 1920×1080 r24, cached (static layer at 0.25)",
+        &|| {
+            let pm =
+                sc_render::render_region(&blurred, &pixels, full, 0.25, &fonts, &patches, &|_| {
+                    true
+                })
+                .unwrap();
             upload(&pm);
         },
     );
@@ -417,6 +537,23 @@ fn screenshot() {
         h.run();
         let (a, b) = (screen(&h, 60.0, 180.0), screen(&h, 200.0, 260.0));
         drag(&mut h, a, b);
+        for (key, from, to) in [
+            (Key::B, (300.0, 30.0), (380.0, 80.0)),
+            (Key::H, (220.0, 230.0), (380.0, 250.0)),
+            (Key::S, (20.0, 20.0), (220.0, 150.0)),
+        ] {
+            h.key_press(key);
+            h.run();
+            let (a, b) = (screen(&h, from.0, from.1), screen(&h, to.0, to.1));
+            drag(&mut h, a, b);
+        }
+        h.key_press(Key::N);
+        h.run();
+        let p = screen(&h, 330.0, 150.0);
+        drag(&mut h, p, p);
+        h.key_press_modifiers(Modifiers::COMMAND | Modifiers::ALT, Key::I);
+        h.run();
+        h.query_all_by_label("Shadow").last().unwrap().click();
         h.run();
         let img = h.render().unwrap();
         img.save(dir.join(format!("editor-{name}.png"))).unwrap();

@@ -43,6 +43,41 @@ pub enum StepSequence {
     LowerLetters,
 }
 
+/// Largest blur radius or pixelate block size read from a file, in px.
+pub const MAX_BLUR: f32 = 250.0;
+/// Highest step number read from a file.
+pub const MAX_STEP: u32 = 99_999;
+/// Most points in one pen stroke read from a file.
+pub const MAX_PEN_POINTS: usize = 100_000;
+/// Largest stroke width or font size read from a file, in px.
+pub const MAX_STYLE_SIZE: f32 = 1000.0;
+
+impl StepSequence {
+    /// The badge text for `value` (1-based): `1, 2, 3…`, `A…Z, AA, AB…` or `a…z, aa…`.
+    pub fn label(self, value: u32) -> String {
+        match self {
+            Self::Numbers => value.to_string(),
+            Self::UpperLetters | Self::LowerLetters => {
+                let base = if self == Self::UpperLetters {
+                    b'A'
+                } else {
+                    b'a'
+                };
+                // Bijective base 26: 1 = A, 26 = Z, 27 = AA.
+                let mut n = value.max(1);
+                let mut out = Vec::new();
+                while n > 0 {
+                    n -= 1;
+                    out.push(base + u8::try_from(n % 26).unwrap_or(0));
+                    n /= 26;
+                }
+                out.reverse();
+                String::from_utf8(out).unwrap_or_default()
+            }
+        }
+    }
+}
+
 /// What an object is, with the geometry that kind needs.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
@@ -212,7 +247,9 @@ impl Object {
     }
 
     /// True when every coordinate is finite, every rectangle has a non-negative size, the stroke
-    /// width is non-negative, the font size positive and the opacity within 0–1.
+    /// width is non-negative, the font size positive, the opacity within 0–1, and each kind's
+    /// parameters within their limits ([`MAX_BLUR`], [`MAX_STEP`], [`MAX_PEN_POINTS`],
+    /// [`MAX_STYLE_SIZE`]), so a crafted file cannot ask the renderer for unbounded work.
     pub fn is_valid(&self) -> bool {
         let pts_ok = |ps: &[Point]| ps.iter().all(|p| p.is_finite());
         let geometry = match &self.kind {
@@ -227,20 +264,21 @@ impl Object {
             | ObjectKind::Highlight { rect }
             | ObjectKind::Image { rect, .. } => rect.is_valid(),
             ObjectKind::Callout { rect, tail, .. } => rect.is_valid() && tail.is_finite(),
-            ObjectKind::Step { center, .. } => center.is_finite(),
-            ObjectKind::Blur { rect, radius, .. } => {
-                rect.is_valid() && radius.is_finite() && *radius >= 0.0
+            ObjectKind::Step { center, value, .. } => {
+                center.is_finite() && (1..=MAX_STEP).contains(value)
             }
-            ObjectKind::Spotlight { rect, dim } => rect.is_valid() && dim.is_finite(),
+            ObjectKind::Blur { rect, radius, .. } => {
+                rect.is_valid() && (0.0..=MAX_BLUR).contains(radius)
+            }
+            ObjectKind::Spotlight { rect, dim } => rect.is_valid() && (0.0..=1.0).contains(dim),
             ObjectKind::Magnify { source, rect, .. } => source.is_valid() && rect.is_valid(),
-            ObjectKind::Pen { points } => pts_ok(points),
+            ObjectKind::Pen { points } => points.len() <= MAX_PEN_POINTS && pts_ok(points),
         };
         geometry
             && self.rotation.is_finite()
-            && self.style.stroke_width.is_finite()
-            && self.style.stroke_width >= 0.0
-            && self.style.font_size.is_finite()
+            && (0.0..=MAX_STYLE_SIZE).contains(&self.style.stroke_width)
             && self.style.font_size > 0.0
+            && self.style.font_size <= MAX_STYLE_SIZE
             && (0.0..=1.0).contains(&self.style.opacity)
     }
 
@@ -347,6 +385,8 @@ mod tests {
             |o: &mut Object| o.style.opacity = 1.5,
             |o: &mut Object| o.style.opacity = -0.1,
             |o: &mut Object| o.style.font_size = 0.0,
+            |o: &mut Object| o.style.font_size = 1e9,
+            |o: &mut Object| o.style.stroke_width = f32::INFINITY,
         ] {
             let mut o = ok.clone();
             f(&mut o);
@@ -519,6 +559,58 @@ mod tests {
         assert!((o.bounds().width - 27.0).abs() < 0.01); // 18 px font * 1.5
         o.style.font_size = 40.0;
         assert!((o.bounds().width - 60.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn parameters_from_files_are_range_checked() {
+        let bad = [
+            ObjectKind::Blur {
+                rect: Rect::default(),
+                radius: MAX_BLUR + 1.0,
+                pixelate: true,
+            },
+            ObjectKind::Blur {
+                rect: Rect::default(),
+                radius: f32::NAN,
+                pixelate: false,
+            },
+            ObjectKind::Step {
+                center: Point::default(),
+                value: 0,
+                sequence: StepSequence::Numbers,
+            },
+            ObjectKind::Step {
+                center: Point::default(),
+                value: MAX_STEP + 1,
+                sequence: StepSequence::Numbers,
+            },
+            ObjectKind::Spotlight {
+                rect: Rect::default(),
+                dim: 1.5,
+            },
+            ObjectKind::Pen {
+                points: vec![Point::default(); MAX_PEN_POINTS + 1],
+            },
+        ];
+        for k in bad {
+            assert!(!Object::new(k.clone()).is_valid(), "{k:?}");
+        }
+        assert!(
+            Object::new(ObjectKind::Pen {
+                points: vec![Point::default(); MAX_PEN_POINTS]
+            })
+            .is_valid()
+        );
+    }
+
+    #[test]
+    fn step_labels() {
+        assert_eq!(StepSequence::Numbers.label(12), "12");
+        assert_eq!(StepSequence::UpperLetters.label(1), "A");
+        assert_eq!(StepSequence::UpperLetters.label(26), "Z");
+        assert_eq!(StepSequence::UpperLetters.label(27), "AA");
+        assert_eq!(StepSequence::LowerLetters.label(28), "ab");
+        assert_eq!(StepSequence::LowerLetters.label(MAX_STEP).len(), 4);
     }
 
     #[test]
